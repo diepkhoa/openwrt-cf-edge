@@ -14,8 +14,13 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 	cached := st.Records[key]
 	recordID := cached.RecordID
 
-	if !force && recordID != "" && cached.IP == task.TargetIP && cached.Proxied == task.Record.Proxied {
+	if !force && recordID != "" && cached.IP == task.TargetIP && (task.Record.ProxiedOnIPChange || cached.Proxied == task.Record.Proxied) {
 		return false, false, nil
+	}
+
+	desiredProxied := task.Record.Proxied
+	if task.Record.ProxiedOnIPChange {
+		desiredProxied = true
 	}
 
 	if recordID == "" || force {
@@ -46,7 +51,7 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 				UpdatedAt: time.Now().UTC(),
 			}
 			dirty = true
-			if matched.Proxied == task.Record.Proxied {
+			if task.Record.ProxiedOnIPChange || matched.Proxied == desiredProxied {
 				return len(staleIDs) > 0, dirty, nil
 			}
 		} else {
@@ -54,12 +59,16 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 		}
 	}
 
+	desiredTTL := defaultTTL
+	if desiredProxied {
+		desiredTTL = 1 // Cloudflare Auto TTL required for proxied records.
+	}
 	desired := DNSRecord{
 		Type:    task.Type,
 		Name:    task.Record.Subdomain,
 		Content: task.TargetIP,
-		TTL:     defaultTTL,
-		Proxied: task.Record.Proxied,
+		TTL:     desiredTTL,
+		Proxied: desiredProxied,
 	}
 
 	if recordID != "" {
@@ -72,7 +81,7 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 				Subdomain: task.Record.Subdomain,
 				Type:      task.Type,
 				IP:        task.TargetIP,
-				Proxied:   task.Record.Proxied,
+				Proxied:   desiredProxied,
 				UpdatedAt: time.Now().UTC(),
 			}
 			return true, true, nil
@@ -96,7 +105,7 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 		Subdomain: task.Record.Subdomain,
 		Type:      task.Type,
 		IP:        task.TargetIP,
-		Proxied:   task.Record.Proxied,
+		Proxied:   desiredProxied,
 		UpdatedAt: time.Now().UTC(),
 	}
 	return true, true, nil
@@ -192,7 +201,10 @@ func (u *Updater) buildTasks(snap ipwatch.Snapshot, filterSubdomains []string) [
 func (u *Updater) allTasksSynced(st state.RuntimeState, tasks []syncTask) bool {
 	for _, task := range tasks {
 		entry, ok := st.Records[state.RecordKey(task.Record.Subdomain, task.Type)]
-		if !ok || entry.RecordID == "" || entry.IP != task.TargetIP || entry.Proxied != task.Record.Proxied {
+		if !ok || entry.RecordID == "" || entry.IP != task.TargetIP {
+			return false
+		}
+		if !task.Record.ProxiedOnIPChange && entry.Proxied != task.Record.Proxied {
 			return false
 		}
 	}

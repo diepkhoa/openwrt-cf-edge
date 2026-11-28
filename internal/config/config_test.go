@@ -288,6 +288,59 @@ cloudflare:
 		t.Fatalf("unexpected normalized WANConfig: %+v", newDevCfg.WAN)
 	}
 
+	// Verify proxy_first DDoS mode allows empty worker_url/worker_token and proxied_on_ip_change validates.
+	proxyFirstCfg, err := Parse([]byte(`
+wan:
+  overlay_device: "wt0"
+  lan_device: "eth1.20"
+  extra_lan_devices: ["eth1.30", "eth1.20", "eth1.30"]
+cloudflare:
+  zone_id: z
+  api_token: t
+  records:
+    - subdomain: edge.example.com
+      ipv4: true
+      proxied_on_ip_change: true
+ddos_shield:
+  enabled: true
+  mode: "proxy_first"
+  fw_drop_pps_threshold: 30000
+`))
+	if err != nil {
+		t.Fatalf("expected valid proxy_first config, got: %v", err)
+	}
+	if proxyFirstCfg.DDoSShield.Mode != "proxy_first" || proxyFirstCfg.DDoSShield.FWDropPPSThreshold != 30000 {
+		t.Fatalf("unexpected DDoSShield config: %+v", proxyFirstCfg.DDoSShield)
+	}
+	if len(proxyFirstCfg.WAN.ExtraLANDevices) != 1 || proxyFirstCfg.WAN.ExtraLANDevices[0] != "eth1.30" {
+		t.Fatalf("expected deduplicated extra_lan_devices=[eth1.30], got %v", proxyFirstCfg.WAN.ExtraLANDevices)
+	}
+	if _, err := Parse([]byte(`
+wan:
+  overlay_device: wt0
+cloudflare:
+  zone_id: z
+  api_token: t
+  records:
+    - subdomain: edge.example.com
+      ipv4: true
+      proxied: true
+      proxied_on_ip_change: true
+`)); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Fatalf("expected mutual exclusivity error for proxied + proxied_on_ip_change, got %v", err)
+	}
+	if _, err := Parse([]byte(`
+wan:
+  overlay_device: wt0
+cloudflare:
+  enabled: false
+ddos_shield:
+  enabled: true
+  mode: "invalid_mode"
+`)); err == nil || !strings.Contains(err.Error(), "ddos_shield.mode") {
+		t.Fatalf("expected invalid ddos_shield.mode error, got %v", err)
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))

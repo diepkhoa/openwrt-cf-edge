@@ -53,6 +53,7 @@ type statusFeaturesJSON struct {
 }
 
 type statusShieldJSON struct {
+	Mode           string `json:"mode,omitempty"`
 	Active         bool   `json:"active"`
 	Manual         bool   `json:"manual"`
 	Reason         string `json:"reason,omitempty"`
@@ -105,6 +106,7 @@ func renderStatusJSON(w io.Writer, rep statusReport) error {
 			Telegram:          cfg.Telegram.Enabled,
 		},
 		Shield: statusShieldJSON{
+			Mode:           cfg.DDoSShield.Mode,
 			Active:         rep.Shielded,
 			Manual:         rep.Lock.Manual,
 			Reason:         rep.Lock.Reason,

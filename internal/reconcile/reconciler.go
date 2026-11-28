@@ -132,13 +132,13 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 
 		if rec.IPv4 {
 			expected := expectedRecordIP(st, rec.Subdomain, "A", st.LastIPv4)
-			if r.checkRecordMismatch(ctx, rec.Subdomain, "A", expected) {
+			if r.checkRecordMismatch(ctx, rec.Subdomain, "A", expected, rec.ProxiedOnIPChange) {
 				needsSync = true
 			}
 		}
 		if !needsSync && rec.IPv6 {
 			expected := expectedRecordIP(st, rec.Subdomain, "AAAA", st.LastIPv6)
-			if r.checkRecordMismatch(ctx, rec.Subdomain, "AAAA", expected) {
+			if r.checkRecordMismatch(ctx, rec.Subdomain, "AAAA", expected, rec.ProxiedOnIPChange) {
 				needsSync = true
 			}
 		}
@@ -179,7 +179,7 @@ func expectedRecordIP(st state.RuntimeState, subdomain, recordType, fallback str
 	return fallback
 }
 
-func (r *Reconciler) checkRecordMismatch(ctx context.Context, subdomain, recordType, expectedIP string) bool {
+func (r *Reconciler) checkRecordMismatch(ctx context.Context, subdomain, recordType, expectedIP string, allowCFProxy bool) bool {
 	res := r.resolver.Query(ctx, subdomain, recordType)
 	switch res.Outcome {
 	case OutcomeNetError:
@@ -191,6 +191,10 @@ func (r *Reconciler) checkRecordMismatch(ctx context.Context, subdomain, recordT
 	case OutcomeOK:
 		for _, ip := range res.IPs {
 			if r.cfIPs != nil && r.cfIPs.IsProxyIP(ctx, ip) {
+				if allowCFProxy {
+					r.logger.Debug("reconcile observed Cloudflare Proxy IP on proxied_on_ip_change record, preserving", "subdomain", subdomain, "ip", ip.String())
+					return false
+				}
 				r.logger.Warn("reconcile detected Cloudflare Proxy IP on non-proxied subdomain", "subdomain", subdomain, "ip", ip.String())
 				return true
 			}

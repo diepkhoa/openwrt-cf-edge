@@ -20,6 +20,8 @@ type RawCounters struct {
 	WANRxPackets   uint64
 	OverlayTxBytes uint64
 	LANTxBytes     uint64
+	FWDropPackets  uint64
+	HasFWDrops     bool
 }
 
 // SampleReader reads kernel network and conntrack counters.
@@ -29,15 +31,23 @@ type SampleReader interface {
 
 // ProcSysReader reads counters directly from /proc and /sys on Linux.
 type ProcSysReader struct {
-	procRoot string
-	sysRoot  string
+	procRoot        string
+	sysRoot         string
+	extraLANDevices []string
 }
 
 // NewProcSysReader constructs a reader rooted at /proc and /sys.
-func NewProcSysReader() *ProcSysReader {
+func NewProcSysReader(extraLANDevices ...string) *ProcSysReader {
+	var extras []string
+	for _, dev := range extraLANDevices {
+		if d := strings.TrimSpace(dev); d != "" {
+			extras = append(extras, d)
+		}
+	}
 	return &ProcSysReader{
-		procRoot: "/proc",
-		sysRoot:  "/sys",
+		procRoot:        "/proc",
+		sysRoot:         "/sys",
+		extraLANDevices: extras,
 	}
 }
 
@@ -80,6 +90,14 @@ func (r *ProcSysReader) Read(wanL3, overlayIface, lanIface string) (RawCounters,
 			out.LANTxBytes = txLAN
 		}
 	}
+	for _, extra := range r.extraLANDevices {
+		if extra == "" || extra == lanIface || extra == overlayIface || extra == wanL3 {
+			continue
+		}
+		if txExtra, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", extra, "statistics", "tx_bytes")); err == nil {
+			out.LANTxBytes += txExtra
+		}
+	}
 	return out, nil
 }
 
@@ -92,6 +110,8 @@ type RateSnapshot struct {
 	TXLANMbps     float64
 	JunkMbps      float64
 	RXPPS         float64
+	FWDropPPS     float64
+	HasFWDrops    bool
 }
 
 // ComputeRates computes traffic rates between prev and cur, guarding against counter resets.
@@ -127,6 +147,10 @@ func ComputeRates(prev, cur RawCounters) RateSnapshot {
 		snap.JunkMbps = 0
 	}
 	snap.RXPPS = float64(dWanPkts) / dt
+	if prev.HasFWDrops && cur.HasFWDrops && cur.FWDropPackets >= prev.FWDropPackets {
+		snap.HasFWDrops = true
+		snap.FWDropPPS = float64(cur.FWDropPackets-prev.FWDropPackets) / dt
+	}
 	return snap
 }
 
