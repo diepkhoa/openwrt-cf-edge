@@ -69,6 +69,11 @@ func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
 			cfg.WAN.LANDevice = lan
 			cfg.WAN.LANIface = lan
 		}
+		for i, extra := range cfg.WAN.ExtraLANDevices {
+			if resolved := platform.ResolveKernelDevice(resolveCtx, ubusClient, extra, logger); resolved != "" {
+				cfg.WAN.ExtraLANDevices[i] = resolved
+			}
+		}
 		if cfg.Metrics.BindDevice != "" {
 			cfg.Metrics.BindDevice = platform.ResolveKernelDevice(resolveCtx, ubusClient, cfg.Metrics.BindDevice, logger)
 		}
@@ -88,7 +93,7 @@ func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
 		cfg,
 		ubusClient,
 		pinger,
-		ddos.NewProcSysReader(),
+		ddos.NewProcSysReader(cfg.WAN.ExtraLANDevices...),
 		firewall,
 		worker,
 		store,
@@ -111,7 +116,7 @@ func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
 		logger,
 	)
 	edgeFW := edgefw.NewManager(cfg, ubusClient, nil, nil, nil, nil, notifier, logger)
-	metricsCol := metrics.NewCollector(cfg, env, version, ubusClient, store, ddos.NewProcSysReader(), nil, func(ctx context.Context) string {
+	metricsCol := metrics.NewCollector(cfg, env, version, ubusClient, store, ddos.NewProcSysReader(cfg.WAN.ExtraLANDevices...), nil, func(ctx context.Context) string {
 		if iface, _, err := netInsp.DefaultRouteIPv4(ctx); err == nil {
 			return iface
 		}
@@ -209,7 +214,7 @@ func runDaemon(args []string) error {
 				deps.cfg,
 				deps.ubusClient,
 				deps.pinger,
-				ddos.NewProcSysReader(),
+				ddos.NewProcSysReader(deps.cfg.WAN.ExtraLANDevices...),
 				deps.firewall,
 				deps.worker,
 				deps.store,
@@ -246,6 +251,7 @@ func runDaemon(args []string) error {
 		"reconcile", deps.cfg.Reconcile.Enabled,
 		"pppoe_guard", deps.env.HasUbus && deps.cfg.PPPoEGuard.Enabled,
 		"ddos_shield", deps.env.HasUbus && deps.cfg.DDoSShield.Enabled,
+		"ddos_mode", deps.cfg.DDoSShield.Mode,
 		"edge_firewall", deps.cfg.EdgeFirewall.Enabled,
 		"metrics", deps.cfg.Metrics.Enabled,
 		"mesh_watchdog", deps.cfg.MeshWatchdog.Enabled,

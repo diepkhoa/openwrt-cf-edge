@@ -132,13 +132,14 @@ type AutoUpdateConfig struct {
 
 // WANConfig defines the OpenWrt logical WAN interfaces and Linux kernel L3 device names.
 type WANConfig struct {
-	IfaceV4       string `yaml:"iface_v4"`       // OpenWrt logical interface for IPv4 (ubus)
-	IfaceV6       string `yaml:"iface_v6"`       // OpenWrt logical interface for IPv6 (ubus)
-	WANDeviceV4   string `yaml:"wan_device_v4"`  // Optional Linux L3 device override (e.g. pppoe-wan, eth1.11, eth0)
-	OverlayDevice string `yaml:"overlay_device"` // Linux L3 device for NetBird/WireGuard (e.g. wt0)
-	LANDevice     string `yaml:"lan_device"`     // Linux L3 device for LAN bridge (e.g. br-lan, br-lan.50)
-	OverlayIface  string `yaml:"overlay_iface"`  // Deprecated alias for overlay_device
-	LANIface      string `yaml:"lan_iface"`      // Deprecated alias for lan_device
+	IfaceV4         string   `yaml:"iface_v4"`          // OpenWrt logical interface for IPv4 (ubus)
+	IfaceV6         string   `yaml:"iface_v6"`          // OpenWrt logical interface for IPv6 (ubus)
+	WANDeviceV4     string   `yaml:"wan_device_v4"`     // Optional Linux L3 device override (e.g. pppoe-wan, eth1.11, eth0)
+	OverlayDevice   string   `yaml:"overlay_device"`    // Linux L3 device for NetBird/WireGuard (e.g. wt0)
+	LANDevice       string   `yaml:"lan_device"`        // Linux L3 device for LAN bridge (e.g. br-lan, br-lan.50)
+	ExtraLANDevices []string `yaml:"extra_lan_devices"` // Optional extra LAN/Guest L3 devices (e.g. ["eth1.30"]) subtracted from JunkMbps
+	OverlayIface    string   `yaml:"overlay_iface"`     // Deprecated alias for overlay_device
+	LANIface        string   `yaml:"lan_iface"`         // Deprecated alias for lan_device
 }
 
 // EffectiveOverlayDevice returns the configured overlay L3 device (overlay_device or legacy overlay_iface).
@@ -167,10 +168,11 @@ type CloudflareConfig struct {
 
 // RecordConfig configures DDNS synchronization for a single subdomain.
 type RecordConfig struct {
-	Subdomain string `yaml:"subdomain"`
-	IPv4      bool   `yaml:"ipv4"`
-	IPv6      bool   `yaml:"ipv6"`
-	Proxied   bool   `yaml:"proxied"`
+	Subdomain         string `yaml:"subdomain"`
+	IPv4              bool   `yaml:"ipv4"`
+	IPv6              bool   `yaml:"ipv6"`
+	Proxied           bool   `yaml:"proxied"`
+	ProxiedOnIPChange bool   `yaml:"proxied_on_ip_change"` // Push proxied=true when WAN IP changes; preserve CF proxy state otherwise
 }
 
 // ReconcileConfig configures periodic direct DNS verification bypassing local cache.
@@ -191,6 +193,7 @@ type PPPoEGuardConfig struct {
 // DDoSShieldConfig configures optional edge DDoS detection, firewall shielding, and Worker sync.
 type DDoSShieldConfig struct {
 	Enabled            bool     `yaml:"enabled"`
+	Mode               string   `yaml:"mode"` // "shield" (default) or "proxy_first"
 	WorkerURL          string   `yaml:"worker_url"`
 	WorkerToken        string   `yaml:"worker_token"`
 	WANIngressPort     int      `yaml:"wan_ingress_port"`
@@ -199,6 +202,7 @@ type DDoSShieldConfig struct {
 	ConntrackThreshold int64    `yaml:"conntrack_threshold"`
 	JunkMbpsThreshold  float64  `yaml:"junk_mbps_threshold"`
 	RXPPSThreshold     float64  `yaml:"rx_pps_threshold"`
+	FWDropPPSThreshold float64  `yaml:"fw_drop_pps_threshold"` // Optional drop PPS threshold read from table inet cf_edge_fw
 	MaxRedialsPerHour  int      `yaml:"max_redials_per_hour"`
 	StatusPollInterval Duration `yaml:"status_poll_interval"`
 }

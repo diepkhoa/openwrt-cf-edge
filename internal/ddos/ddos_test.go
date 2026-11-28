@@ -398,3 +398,102 @@ func TestEnterShieldNoRedialAlwaysNotifiesWhileRateLimitThrottles(t *testing.T) 
 		t.Fatalf("expected rate-limit notice to be throttled after 10m window check, got total=%d", notifier.Count())
 	}
 }
+
+type fakeDropReader struct {
+	mu     sync.Mutex
+	counts []uint64
+	idx    int
+}
+
+func (f *fakeDropReader) ReadDropPackets(context.Context) (uint64, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v := f.counts[f.idx]
+	if f.idx < len(f.counts)-1 {
+		f.idx++
+	}
+	return v, true, nil
+}
+
+func TestParseFWDropPacketsAndProxyFirstRedial(t *testing.T) {
+	sampleJSON := []byte(`{
+		"nftables": [
+			{"rule": {"chain": "prerouting_raw", "expr": [{"counter": {"packets": 45000, "bytes": 2700000}}, {"drop": null}]}},
+			{"rule": {"chain": "rule_in_haproxy", "expr": [{"counter": {"packets": 1200, "bytes": 72000}}, {"return": null}]}},
+			{"rule": {"chain": "rule_in_haproxy", "expr": [{"counter": {"packets": 5000, "bytes": 300000}}, {"drop": null}]}}
+		]
+	}`)
+	total, ok, err := ParseFWDropPackets(sampleJSON)
+	if err != nil || !ok || total != 50000 {
+		t.Fatalf("ParseFWDropPackets = (%d, %v, %v), want (50000, true, nil)", total, ok, err)
+	}
+
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "shield.lock")
+	store := state.NewStore(filepath.Join(dir, "state.json"))
+	ub := &fakeUbus{}
+	fw := &fakeFirewall{}
+	notifier := &fakeNotifier{}
+	var synced atomic.Int32
+
+	cfg := &config.Config{
+		NodeName: "x96air",
+		WAN:      config.WANConfig{IfaceV4: "wan", IfaceV6: "wan6", OverlayDevice: "wt0", LANDevice: "eth1.20"},
+		DDoSShield: config.DDoSShieldConfig{
+			Enabled:            true,
+			Mode:               "proxy_first",
+			CheckInterval:      config.Duration(5 * time.Millisecond),
+			SustainDuration:    config.Duration(10 * time.Millisecond),
+			FWDropPPSThreshold: 20000,
+			RXPPSThreshold:     50000,
+			MaxRedialsPerHour:  2,
+		},
+	}
+
+	t0 := time.Unix(7000, 0)
+	reader := &fakeReader{
+		samples: []RawCounters{
+			{Timestamp: t0, Conntrack: 300, WANRxBytes: 1000, WANRxPackets: 100},
+			{Timestamp: t0.Add(time.Second), Conntrack: 300, WANRxBytes: 50_000_000, WANRxPackets: 70_100},
+			{Timestamp: t0.Add(2 * time.Second), Conntrack: 300, WANRxBytes: 100_000_000, WANRxPackets: 140_100},
+			{Timestamp: t0.Add(3 * time.Second), Conntrack: 300, WANRxBytes: 150_000_000, WANRxPackets: 210_100},
+			{Timestamp: t0.Add(4 * time.Second), Conntrack: 300, WANRxBytes: 200_000_000, WANRxPackets: 280_100},
+			{Timestamp: t0.Add(5 * time.Second), Conntrack: 300, WANRxBytes: 250_000_000, WANRxPackets: 350_100},
+		},
+	}
+	dropReader := &fakeDropReader{counts: []uint64{1000, 41000, 81000, 121000, 161000, 201000}}
+
+	mgr := NewShieldManager(
+		cfg, ub, fakePinger{}, reader, fw, nil, store, notifier,
+		func(context.Context) (string, error) { return "1.54.5.10", nil },
+		func(context.Context) error { synced.Add(1); return nil },
+		lockPath, nil,
+		WithTimings(time.Millisecond, 50*time.Millisecond, 2*time.Millisecond),
+		WithDropReader(dropReader),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.Run(ctx)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if ub.ups.Load() >= 2 && synced.Load() >= 1 && notifier.Count() >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	if state.IsShielded(lockPath) || fw.applies != 0 {
+		t.Fatalf("proxy_first mode must NOT write shield.lock or apply nft cf_edge_shield (shielded=%v applies=%d)", state.IsShielded(lockPath), fw.applies)
+	}
+	if ub.downs.Load() < 2 || ub.ups.Load() < 2 || synced.Load() == 0 {
+		t.Fatalf("expected redial + DDNS sync in proxy_first mode, got downs=%d ups=%d synced=%d", ub.downs.Load(), ub.ups.Load(), synced.Load())
+	}
+}

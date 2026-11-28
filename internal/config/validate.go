@@ -32,6 +32,7 @@ func defaultConfig() Config {
 		},
 		DDoSShield: DDoSShieldConfig{
 			Enabled:            false,
+			Mode:               "shield",
 			WANIngressPort:     443,
 			CheckInterval:      Duration(5 * time.Second),
 			SustainDuration:    Duration(25 * time.Second),
@@ -82,6 +83,7 @@ func (c *Config) normalizeAndValidate() error {
 	}
 	c.WAN.OverlayIface = c.WAN.OverlayDevice
 	c.WAN.LANIface = c.WAN.LANDevice
+	c.WAN.ExtraLANDevices = normalizeDeviceList(c.WAN.ExtraLANDevices, c.WAN.LANDevice)
 	if c.WAN.IfaceV4 == "" {
 		c.WAN.IfaceV4 = "wan"
 	}
@@ -130,6 +132,9 @@ func (c *Config) validateCloudflare() error {
 		}
 		if !rec.IPv4 && !rec.IPv6 {
 			return fmt.Errorf("cloudflare.records[%d] (%s) must enable ipv4 or ipv6", i, rec.Subdomain)
+		}
+		if rec.Proxied && rec.ProxiedOnIPChange {
+			return fmt.Errorf("cloudflare.records[%d] (%s): set either proxied or proxied_on_ip_change, not both", i, rec.Subdomain)
 		}
 		if _, dup := seen[rec.Subdomain]; dup {
 			return fmt.Errorf("duplicate cloudflare record subdomain %q", rec.Subdomain)
@@ -208,7 +213,42 @@ func (c *Config) validatePPPoEGuard() error {
 	return nil
 }
 
+func normalizeDeviceList(devs []string, primary string) []string {
+	if len(devs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(devs)+1)
+	if primary != "" {
+		seen[primary] = struct{}{}
+	}
+	out := make([]string, 0, len(devs))
+	for _, raw := range devs {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		if _, dup := seen[d]; dup {
+			continue
+		}
+		seen[d] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
 func (c *Config) validateDDoSShield() error {
+	c.DDoSShield.Mode = strings.ToLower(strings.TrimSpace(c.DDoSShield.Mode))
+	if c.DDoSShield.Mode == "" {
+		c.DDoSShield.Mode = "shield"
+	}
+	switch c.DDoSShield.Mode {
+	case "shield", "proxy_first":
+	default:
+		return fmt.Errorf("ddos_shield.mode %q must be \"shield\" or \"proxy_first\"", c.DDoSShield.Mode)
+	}
+	if c.DDoSShield.FWDropPPSThreshold < 0 {
+		return errors.New("ddos_shield.fw_drop_pps_threshold must be non-negative")
+	}
 	if c.DDoSShield.WANIngressPort == 0 && !c.DDoSShield.Enabled {
 		c.DDoSShield.WANIngressPort = 443
 	}
@@ -224,21 +264,35 @@ func (c *Config) validateDDoSShield() error {
 	if c.WAN.EffectiveOverlayDevice() == "" {
 		return errors.New("wan.overlay_device (or overlay_iface) must not be empty when ddos_shield is enabled")
 	}
-	if c.DDoSShield.WorkerURL == "" {
-		return errors.New("ddos_shield.worker_url must not be empty when ddos_shield is enabled")
+	if c.DDoSShield.WorkerURL != "" {
+		u, err := url.ParseRequestURI(c.DDoSShield.WorkerURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("ddos_shield.worker_url %q is not a valid http/https URL", c.DDoSShield.WorkerURL)
+		}
 	}
-	u, err := url.ParseRequestURI(c.DDoSShield.WorkerURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("ddos_shield.worker_url %q is not a valid http/https URL", c.DDoSShield.WorkerURL)
+	if c.DDoSShield.Mode == "shield" {
+		if c.DDoSShield.WorkerURL == "" {
+			return errors.New("ddos_shield.worker_url must not be empty when ddos_shield is enabled")
+		}
+		if c.DDoSShield.WorkerToken == "" {
+			return errors.New("ddos_shield.worker_token must not be empty when ddos_shield is enabled")
+		}
+		if c.DDoSShield.StatusPollInterval.Std() <= 0 {
+			return errors.New("ddos_shield check_interval, sustain_duration, and status_poll_interval must be positive")
+		}
+		if c.DDoSShield.ConntrackThreshold <= 0 || c.DDoSShield.JunkMbpsThreshold <= 0 || c.DDoSShield.RXPPSThreshold <= 0 {
+			return errors.New("ddos_shield thresholds must be positive")
+		}
+	} else {
+		if c.DDoSShield.ConntrackThreshold < 0 || c.DDoSShield.JunkMbpsThreshold < 0 || c.DDoSShield.RXPPSThreshold < 0 {
+			return errors.New("ddos_shield thresholds must be non-negative")
+		}
+		if c.DDoSShield.ConntrackThreshold == 0 && c.DDoSShield.FWDropPPSThreshold == 0 && c.DDoSShield.JunkMbpsThreshold == 0 {
+			return errors.New("ddos_shield in proxy_first mode requires at least one positive trigger threshold")
+		}
 	}
-	if c.DDoSShield.WorkerToken == "" {
-		return errors.New("ddos_shield.worker_token must not be empty when ddos_shield is enabled")
-	}
-	if c.DDoSShield.CheckInterval.Std() <= 0 || c.DDoSShield.SustainDuration.Std() <= 0 || c.DDoSShield.StatusPollInterval.Std() <= 0 {
+	if c.DDoSShield.CheckInterval.Std() <= 0 || c.DDoSShield.SustainDuration.Std() <= 0 {
 		return errors.New("ddos_shield check_interval, sustain_duration, and status_poll_interval must be positive")
-	}
-	if c.DDoSShield.ConntrackThreshold <= 0 || c.DDoSShield.JunkMbpsThreshold <= 0 || c.DDoSShield.RXPPSThreshold <= 0 {
-		return errors.New("ddos_shield thresholds must be positive")
 	}
 	if c.DDoSShield.MaxRedialsPerHour <= 0 {
 		return errors.New("ddos_shield.max_redials_per_hour must be positive")

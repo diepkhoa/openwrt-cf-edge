@@ -125,6 +125,22 @@ func FormatShieldExited(nodeName, detail string) string {
 	)
 }
 
+// FormatProxyFirstAction builds an HTML alert when proxy_first DDoS mode triggers a WAN redial (or hits hourly quota).
+func FormatProxyFirstAction(nodeName, reason, newIP, detail string, rateLimited bool) string {
+	title := "🛡️ <b>[cf-edge] DDoS Proxy-First Redial</b>"
+	if rateLimited {
+		title = "⚠️ <b>[cf-edge] DDoS Proxy-First Quota Reached</b>"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s — <code>%s</code>\n", title, html.EscapeString(nodeName))
+	fmt.Fprintf(&b, "• <b>Reason:</b> <code>%s</code>\n", html.EscapeString(reason))
+	if newIP != "" {
+		fmt.Fprintf(&b, "• <b>New WAN IP:</b> <code>%s</code>\n", html.EscapeString(newIP))
+	}
+	fmt.Fprintf(&b, "• <b>Detail:</b> %s", html.EscapeString(detail))
+	return b.String()
+}
+
 // FormatAutoUpdate builds an HTML alert when a scheduled binary update succeeds.
 func FormatAutoUpdate(nodeName, fromVersion, toVersion string, restarting bool) string {
 	action := "binary updated"

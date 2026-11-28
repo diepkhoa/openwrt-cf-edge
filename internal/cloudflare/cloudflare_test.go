@@ -270,3 +270,84 @@ func TestUpdaterFlushesPendingNotifyWhenIPv6ArrivesLater(t *testing.T) {
 		t.Fatalf("expected combined IPv4 + IPv6 + grouped host (A, AAAA), got:\n%s", msg)
 	}
 }
+
+func TestUpdaterProxiedOnIPChangePreservesWorkerDNSOnly(t *testing.T) {
+	var mu sync.Mutex
+	cfProxied := false
+	cfIP := "198.51.100.1"
+	var putCount, postCount atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			mu.Lock()
+			rec := DNSRecord{
+				ID:      "rec-1",
+				Type:    "A",
+				Name:    "edge.example.com",
+				Content: cfIP,
+				TTL:     60,
+				Proxied: cfProxied,
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": []DNSRecord{rec}})
+		case http.MethodPost:
+			postCount.Add(1)
+		case http.MethodPut:
+			putCount.Add(1)
+			var body DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if !body.Proxied || body.TTL != 1 {
+				t.Errorf("expected PUT with proxied=true and ttl=1 on IP change, got %+v", body)
+			}
+			mu.Lock()
+			cfIP = body.Content
+			cfProxied = body.Proxied
+			mu.Unlock()
+			body.ID = "rec-1"
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": body})
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store := state.NewStore(filepath.Join(dir, "state.json"))
+	cfg := newTestConfig()
+	cfg.Cloudflare.Records = []config.RecordConfig{
+		{Subdomain: "edge.example.com", IPv4: true, Proxied: false, ProxiedOnIPChange: true},
+	}
+	api := NewHTTPClient("secret", WithBaseURL(srv.URL))
+	upd := NewUpdater(cfg, api, store, nil, filepath.Join(dir, "shield.lock"), nil,
+		WithTiming(0, 0, 0, 1, 1),
+	)
+
+	// Step 1: IP changes from 198.51.100.1 -> 198.51.100.2 => cf-edge must push proxied=true.
+	if err := upd.Sync(context.Background(), ipwatch.Snapshot{IPv4: "198.51.100.2"}, SyncOptions{}); err != nil {
+		t.Fatalf("IP-change sync failed: %v", err)
+	}
+	if putCount.Load() != 1 {
+		t.Fatalf("expected 1 PUT pushing proxied=true, got %d", putCount.Load())
+	}
+
+	// Step 2: Worker lowers Cloudflare DNS record back to DNS Only (proxied=false) without changing IP.
+	mu.Lock()
+	cfProxied = false
+	mu.Unlock()
+
+	// Step 3: Subsequent normal & forced syncs for the SAME IP must NOT override Worker's proxied=false.
+	if err := upd.Sync(context.Background(), ipwatch.Snapshot{IPv4: "198.51.100.2"}, SyncOptions{}); err != nil {
+		t.Fatalf("same-IP normal sync failed: %v", err)
+	}
+	if err := upd.Sync(context.Background(), ipwatch.Snapshot{IPv4: "198.51.100.2"}, SyncOptions{Force: true}); err != nil {
+		t.Fatalf("same-IP forced sync failed: %v", err)
+	}
+	if putCount.Load() != 1 || postCount.Load() != 0 {
+		t.Fatalf("expected 0 extra PUT/POST while IP unchanged, got put=%d post=%d", putCount.Load(), postCount.Load())
+	}
+	mu.Lock()
+	stillUnproxied := !cfProxied
+	mu.Unlock()
+	if !stillUnproxied {
+		t.Fatal("cf-edge unexpectedly reverted Worker's proxied=false back to true")
+	}
+}

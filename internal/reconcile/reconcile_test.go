@@ -199,4 +199,45 @@ func TestReconcilerBehavior(t *testing.T) {
 	if err := recErr.ReconcileOnce(context.Background()); err != nil {
 		t.Fatalf("ReconcileOnce NET_ERROR failed: %v", err)
 	}
+
+	// Verify proxied_on_ip_change record preserves Cloudflare Proxy IP during Worker cooldown.
+	synced = nil
+	cfgProxyFirst := &config.Config{
+		NodeName: "x96air",
+		Cloudflare: config.CloudflareConfig{
+			Enabled: true,
+			Records: []config.RecordConfig{
+				{Subdomain: "cfproxy.example.com", IPv4: true, ProxiedOnIPChange: true},
+				{Subdomain: "drifted.example.com", IPv4: true, ProxiedOnIPChange: true},
+			},
+		},
+		Reconcile: config.ReconcileConfig{
+			Enabled:   true,
+			Interval:  config.Duration(time.Minute),
+			Resolvers: []string{addr},
+		},
+	}
+	recProxyFirst := NewReconciler(
+		cfgProxyFirst,
+		store,
+		NewDirectResolver([]string{addr}, time.Second),
+		NewCFProxyCatalog(store, cfIPSrv.URL),
+		func(context.Context) (ipwatch.Snapshot, error) {
+			return ipwatch.Snapshot{IPv4: "203.0.113.10"}, nil
+		},
+		func(_ context.Context, _ ipwatch.Snapshot, opts cloudflare.SyncOptions) error {
+			mu.Lock()
+			defer mu.Unlock()
+			synced = append(synced, opts.Subdomains...)
+			return nil
+		},
+		filepath.Join(dir, "shield.lock"),
+		nil,
+	)
+	if err := recProxyFirst.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("ReconcileOnce proxy-first failed: %v", err)
+	}
+	if len(synced) != 1 || synced[0] != "drifted.example.com" {
+		t.Fatalf("expected cfproxy.example.com skipped & drifted synced, got %v", synced)
+	}
 }

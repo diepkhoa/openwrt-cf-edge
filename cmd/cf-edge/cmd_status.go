@@ -131,7 +131,7 @@ func renderStatus(w io.Writer, rep statusReport) {
 	}
 
 	fmt.Fprintf(w, "PPPoE Guard:   %s\n", formatPPPoEGuardStatus(cfg.PPPoEGuard.Enabled, st.PPPoEStatus))
-	fmt.Fprintf(w, "DDoS Shield:   %s\n", formatDDoSShieldStatus(cfg.DDoSShield.Enabled, rep.Shielded, rep.Lock, rep.LockErr, rep.NftActive))
+	fmt.Fprintf(w, "DDoS Shield:   %s\n", formatDDoSShieldStatus(cfg.DDoSShield, rep.Shielded, rep.Lock, rep.LockErr, rep.NftActive))
 	fmt.Fprintf(w, "Edge Firewall: %s\n", formatEdgeFirewallStatus(cfg.EdgeFirewall.Enabled, rep.EdgeFWStatus))
 	if cfg.Metrics.Enabled {
 		fmt.Fprintf(w, "Metrics:       true (%s:%d)\n", cfg.Metrics.BindDevice, cfg.Metrics.Port)
@@ -179,8 +179,12 @@ func renderStatus(w io.Writer, rep statusReport) {
 		sort.Strings(keys)
 		for _, k := range keys {
 			rec := st.Records[k]
-			fmt.Fprintf(w, "  - %-32s %-4s %-39s (id=%s proxied=%v)\n",
-				rec.Subdomain, rec.Type, rec.IP, rec.RecordID, rec.Proxied)
+			extra := ""
+			if hasProxiedOnIPChange(cfg, rec.Subdomain) {
+				extra = " auto_proxy_on_ip_change=true"
+			}
+			fmt.Fprintf(w, "  - %-32s %-4s %-39s (id=%s proxied=%v%s)\n",
+				rec.Subdomain, rec.Type, rec.IP, rec.RecordID, rec.Proxied, extra)
 		}
 	}
 }
@@ -195,15 +199,27 @@ func formatPPPoEGuardStatus(enabled bool, info *state.PPPoERuntimeInfo) string {
 	return "true (idle)"
 }
 
-func formatDDoSShieldStatus(enabled, shielded bool, lock state.ShieldLock, lockErr error, nftActive bool) string {
+func hasProxiedOnIPChange(cfg *config.Config, subdomain string) bool {
+	for _, r := range cfg.Cloudflare.Records {
+		if strings.EqualFold(r.Subdomain, subdomain) {
+			return r.ProxiedOnIPChange
+		}
+	}
+	return false
+}
+
+func formatDDoSShieldStatus(cfg config.DDoSShieldConfig, shielded bool, lock state.ShieldLock, lockErr error, nftActive bool) string {
 	if shielded {
 		return fmt.Sprintf("%v (ACTIVE reason=%q manual=%v port=%d since=%s nft=%v)",
-			enabled, lock.Reason, lock.Manual, lock.WANIngressPort, lock.EnteredAt.Local().Format(time.RFC3339), nftActive)
+			cfg.Enabled, lock.Reason, lock.Manual, lock.WANIngressPort, lock.EnteredAt.Local().Format(time.RFC3339), nftActive)
 	}
 	if lockErr != nil {
-		return fmt.Sprintf("%v (lock_err=%v, nft=%v)", enabled, lockErr, nftActive)
+		return fmt.Sprintf("%v (lock_err=%v, nft=%v)", cfg.Enabled, lockErr, nftActive)
 	}
-	return fmt.Sprintf("%v (shield=inactive, nft=%v)", enabled, nftActive)
+	if cfg.Enabled && cfg.Mode == "proxy_first" {
+		return fmt.Sprintf("true (mode=proxy_first, fw_drop_pps=%.0f, nft=%v)", cfg.FWDropPPSThreshold, nftActive)
+	}
+	return fmt.Sprintf("%v (shield=inactive, nft=%v)", cfg.Enabled, nftActive)
 }
 
 func formatEdgeFirewallStatus(enabled bool, st edgefw.RuntimeStatus) string {

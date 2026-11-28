@@ -39,6 +39,7 @@ type ShieldManager struct {
 	ubus            ubus.Client
 	pinger          netutil.Pinger
 	reader          SampleReader
+	dropReader      DropCounterReader
 	firewall        Firewall
 	worker          WorkerAPI
 	store           *state.Store
@@ -90,6 +91,13 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
+// WithDropReader overrides the cf_edge_fw drop counter reader (used in unit tests).
+func WithDropReader(reader DropCounterReader) Option {
+	return func(m *ShieldManager) {
+		m.dropReader = reader
+	}
+}
+
 // NewShieldManager constructs a ShieldManager.
 func NewShieldManager(
 	cfg *config.Config,
@@ -117,6 +125,7 @@ func NewShieldManager(
 		ubus:           ubusClient,
 		pinger:         pinger,
 		reader:         reader,
+		dropReader:     NftDropReader{},
 		firewall:       firewall,
 		worker:         worker,
 		store:          store,

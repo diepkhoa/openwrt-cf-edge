@@ -37,7 +37,7 @@ func (m *ShieldManager) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if state.IsShielded(m.shieldLockPath) {
+			if m.cfg.DDoSShield.Mode != "proxy_first" && state.IsShielded(m.shieldLockPath) {
 				prevSample = RawCounters{}
 				breachStart = time.Time{}
 				m.handleShieldedTick(ctx, &lastPollAt)
@@ -56,12 +56,18 @@ func (m *ShieldManager) Run(ctx context.Context) {
 				continue
 			}
 
-			cur, err := m.reader.Read(wanDevs[0], m.cfg.WAN.OverlayIface, m.cfg.WAN.LANIface)
+			cur, err := m.reader.Read(wanDevs[0], m.cfg.WAN.EffectiveOverlayDevice(), m.cfg.WAN.EffectiveLANDevice())
 			if err != nil {
 				m.logger.Debug("failed reading ddos metrics", "err", err)
 				prevSample = RawCounters{}
 				breachStart = time.Time{}
 				continue
+			}
+			if m.dropReader != nil && m.cfg.DDoSShield.FWDropPPSThreshold > 0 {
+				if dropPkts, ok, dropErr := m.dropReader.ReadDropPackets(ctx); dropErr == nil && ok {
+					cur.FWDropPackets = dropPkts
+					cur.HasFWDrops = true
+				}
 			}
 
 			rates := ComputeRates(prevSample, cur)
@@ -74,12 +80,18 @@ func (m *ShieldManager) Run(ctx context.Context) {
 			}
 			if breachStart.IsZero() {
 				breachStart = m.nowFn()
-				m.logger.Warn("DDoS threshold breached, starting sustain timer", "reason", reason)
+				m.logger.Warn("DDoS threshold breached, starting sustain timer", "mode", m.effectiveMode(), "reason", reason)
 				continue
 			}
 			if m.nowFn().Sub(breachStart) >= m.cfg.DDoSShield.SustainDuration.Std() {
 				breachStart = time.Time{}
 				prevSample = RawCounters{}
+				if m.effectiveMode() == "proxy_first" {
+					if err := m.TriggerProxyFirstRedial(ctx, reason); err != nil {
+						m.logger.Error("TriggerProxyFirstRedial failed", "err", err)
+					}
+					continue
+				}
 				if err := m.EnterShield(ctx, reason, EnterOptions{}); err != nil {
 					m.logger.Error("EnterShield failed", "err", err)
 				} else {
@@ -118,14 +130,29 @@ func (m *ShieldManager) handleShieldedTick(ctx context.Context, lastPollAt *time
 	}
 }
 
+func (m *ShieldManager) effectiveMode() string {
+	if m.cfg.DDoSShield.Mode == "proxy_first" {
+		return "proxy_first"
+	}
+	return "shield"
+}
+
 func (m *ShieldManager) evaluateBreach(ctx context.Context, wanL3 string, rates RateSnapshot) string {
-	if rates.Conntrack > m.cfg.DDoSShield.ConntrackThreshold {
+	if m.cfg.DDoSShield.ConntrackThreshold > 0 && rates.Conntrack > m.cfg.DDoSShield.ConntrackThreshold {
 		return fmt.Sprintf("conntrack=%d > %d", rates.Conntrack, m.cfg.DDoSShield.ConntrackThreshold)
 	}
-	if !rates.Valid || rates.JunkMbps <= m.cfg.DDoSShield.JunkMbpsThreshold {
+	if rates.Valid && m.cfg.DDoSShield.FWDropPPSThreshold > 0 && rates.HasFWDrops && rates.FWDropPPS > m.cfg.DDoSShield.FWDropPPSThreshold {
+		if m.cfg.DDoSShield.RXPPSThreshold > 0 && rates.RXPPS > m.cfg.DDoSShield.RXPPSThreshold {
+			return fmt.Sprintf("fw_drop_pps=%.0f > %.0f rx_pps=%.0f > %.0f", rates.FWDropPPS, m.cfg.DDoSShield.FWDropPPSThreshold, rates.RXPPS, m.cfg.DDoSShield.RXPPSThreshold)
+		}
+		if m.allPingsFail(ctx, wanL3) {
+			return fmt.Sprintf("fw_drop_pps=%.0f > %.0f + ping_loss", rates.FWDropPPS, m.cfg.DDoSShield.FWDropPPSThreshold)
+		}
+	}
+	if !rates.Valid || m.cfg.DDoSShield.JunkMbpsThreshold <= 0 || rates.JunkMbps <= m.cfg.DDoSShield.JunkMbpsThreshold {
 		return ""
 	}
-	if rates.RXPPS > m.cfg.DDoSShield.RXPPSThreshold {
+	if m.cfg.DDoSShield.RXPPSThreshold > 0 && rates.RXPPS > m.cfg.DDoSShield.RXPPSThreshold {
 		return fmt.Sprintf("junk=%.1fMbps rx_pps=%.0f > %.0f", rates.JunkMbps, rates.RXPPS, m.cfg.DDoSShield.RXPPSThreshold)
 	}
 	if m.allPingsFail(ctx, wanL3) {
@@ -162,8 +189,10 @@ func (m *ShieldManager) ensureFirewall(ctx context.Context) {
 
 func (m *ShieldManager) resolveWANDevices(ctx context.Context) []string {
 	var devs []string
+	ovDev := m.cfg.WAN.EffectiveOverlayDevice()
+	lanDev := m.cfg.WAN.EffectiveLANDevice()
 	addIfValid := func(dev string) {
-		if dev != "" && dev != m.cfg.WAN.OverlayIface && dev != m.cfg.WAN.LANIface && dev != "lo" {
+		if dev != "" && dev != ovDev && dev != lanDev && dev != "lo" {
 			devs = append(devs, dev)
 		}
 	}

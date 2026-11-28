@@ -72,7 +72,7 @@ func TestRenderStatusEnabledAutoUpdateAndFeatures(t *testing.T) {
 		},
 		Reconcile:  config.ReconcileConfig{Enabled: true, Interval: config.Duration(10 * time.Minute)},
 		PPPoEGuard: config.PPPoEGuardConfig{Enabled: true},
-		DDoSShield: config.DDoSShieldConfig{Enabled: true},
+		DDoSShield: config.DDoSShieldConfig{Enabled: true, Mode: "proxy_first", FWDropPPSThreshold: 30000},
 		AutoUpdate: config.AutoUpdateConfig{Enabled: true, Time: "04:15", Restart: true},
 		Telegram:   config.TelegramConfig{Enabled: true},
 	}
@@ -94,6 +94,7 @@ func TestRenderStatusEnabledAutoUpdateAndFeatures(t *testing.T) {
 		"Auto-Update:   true (time=04:15, restart=true)",
 		"Reconcile:     true (interval=10m0s)",
 		"PPPoE Guard:   true (state=healthy redials=0 last_action=none)",
+		"DDoS Shield:   true (mode=proxy_first, fw_drop_pps=30000, nft=false)",
 		"Telegram:      true",
 	} {
 		if !strings.Contains(out, want) {

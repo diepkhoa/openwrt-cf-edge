@@ -11,6 +11,7 @@ wan:
   wan_device_v4: ""        # Optional override (e.g. "pppoe-wan", "eth1.11", "eth0"); empty = auto-detect
   overlay_device: "wt0"    # NetBird/WireGuard kernel device (OpenWrt iface "netbird" -> device "wt0")
   lan_device: "br-lan"     # LAN bridge kernel device (e.g. "br-lan" or "br-lan.50"; legacy overlay_iface/lan_iface still work)
+  extra_lan_devices: []    # Optional additional LAN/Guest VLAN devices (e.g. ["eth1.30"]) subtracted from JunkMbps
 
 cloudflare:
   enabled: true            # Set false to disable DDNS + Reconcile completely (zone_id/api_token/records become optional)
@@ -20,7 +21,8 @@ cloudflare:
     - subdomain: "wg-x96air.example.com"
       ipv4: true
       ipv6: true
-      proxied: false # Set true if Cloudflare Orange Cloud proxy is enabled (skips reconcile)
+      proxied: false               # Set true if Cloudflare Orange Cloud proxy is always enabled
+      proxied_on_ip_change: false  # Proxy-First mode: push proxied=true when WAN IP changes, let Worker restore DNS Only later
 
 reconcile:
   enabled: true
@@ -43,7 +45,8 @@ pppoe_guard:
 # Optional: Enable on Edge Router cooperating with a Cloudflare Maintenance Worker
 ddos_shield:
   enabled: false
-  worker_url: "https://maintenance.example.com"
+  mode: "shield"                         # "shield" (default: nft block + shield.lock) or "proxy_first" (PPPoE redial only; Worker manages proxied->DNS Only)
+  worker_url: "https://maintenance.example.com" # Required in "shield" mode; optional in "proxy_first" mode
   worker_token: "your-worker-bearer-token"
   wan_ingress_port: 443
   check_interval: "5s"
@@ -51,6 +54,7 @@ ddos_shield:
   conntrack_threshold: 5000
   junk_mbps_threshold: 300
   rx_pps_threshold: 80000
+  fw_drop_pps_threshold: 0               # Optional (>0): read dropped PPS from table inet cf_edge_fw (avoids false positives on Guest/IPTV VLANs)
   max_redials_per_hour: 3
   status_poll_interval: "2m"
 
