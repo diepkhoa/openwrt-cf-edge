@@ -69,9 +69,12 @@ func (f *fakeProcReader) Read(string, string, string) (ddos.RawCounters, error) 
 	return s, nil
 }
 
-type fakeNft struct{}
+type fakeNft struct {
+	lastArgs []string
+}
 
-func (fakeNft) Run(context.Context, string, ...string) ([]byte, error) {
+func (f *fakeNft) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	f.lastArgs = append([]string(nil), args...)
 	return []byte(`{"nftables":[{"rule":{"chain":"prerouting_raw","comment":"geoip_haproxy_https_v4","expr":[{"counter":{"packets":42,"bytes":2520}},{"drop":null}]}}]}`), nil
 }
 
@@ -127,7 +130,8 @@ func TestCollectorAndServerHTTPOutput(t *testing.T) {
 		{Timestamp: t0.Add(time.Second), Conntrack: 120, WANRxBytes: 26_001_000, WANRxPackets: 5050, OverlayTxBytes: 1_000_500, LANTxBytes: 100},
 	}}
 
-	col := NewCollector(cfg, platform.Env{HasUbus: true}, "v0.1.12", fakeUbus{}, store, proc, fakeNft{}, nil, filepath.Join(dir, "missing.lock"))
+	nft := &fakeNft{}
+	col := NewCollector(cfg, platform.Env{HasUbus: true}, "v0.1.12", fakeUbus{}, store, proc, nft, nil, filepath.Join(dir, "missing.lock"))
 	col.SetPeerProvider(fakePeerProv{})
 
 	// First scrape initializes baseline counters; second scrape produces valid junk_mbps.
@@ -156,5 +160,8 @@ func TestCollectorAndServerHTTPOutput(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics output missing %q:\n%s", want, body)
 		}
+	}
+	if got := strings.Join(nft.lastArgs, " "); got != "-j -t list table inet cf_edge_fw" {
+		t.Fatalf("collector nft args = %q, want %q", got, "-j -t list table inet cf_edge_fw")
 	}
 }

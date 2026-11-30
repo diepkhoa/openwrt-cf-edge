@@ -27,7 +27,7 @@ type nftRule struct {
 	Expr    []map[string]any `json:"expr"`
 }
 
-// ParseNftCounters extracts rule counters from `nft -j list table inet cf_edge_fw` JSON output.
+// ParseNftCounters extracts rule counters from `nft -j -t list table inet cf_edge_fw` JSON output.
 func ParseNftCounters(data []byte) ([]RuleCounter, error) {
 	var parsed nftJSONOutput
 	if err := json.Unmarshal(data, &parsed); err != nil {

@@ -193,7 +193,7 @@ func (n *fakeNft) Run(_ context.Context, stdin string, args ...string) ([]byte, 
 	n.commands = append(n.commands, cmd)
 
 	switch cmd {
-	case "list table inet cf_edge_fw":
+	case "list table inet cf_edge_fw", "-t list table inet cf_edge_fw":
 		if n.activeTable == "" {
 			return nil, errors.New("no such table")
 		}

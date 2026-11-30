@@ -19,6 +19,7 @@ const (
 	defaultReconnectTimeout = 120 * time.Second
 	defaultReconnectPoll    = 3 * time.Second
 	defaultPingTimeout      = 2 * time.Second
+	defaultWANDevsCacheTTL  = 60 * time.Second
 )
 
 // EnterOptions configures shield activation behavior.
@@ -50,6 +51,9 @@ type ShieldManager struct {
 	shieldLockPath  string
 	logger          *slog.Logger
 	mu              sync.Mutex
+	wanDevsMu       sync.Mutex
+	cachedWANDevs   []string
+	cachedWANDevsAt time.Time
 	nowFn           func() time.Time
 	brasFlushWait   time.Duration
 	reconnectMax    time.Duration
@@ -185,6 +189,7 @@ func (m *ShieldManager) EnterShield(ctx context.Context, reason string, opts Ent
 			m.logger.Warn("max_redials_per_hour exceeded; keeping shield.lock + nft without redialing", "count", count)
 		} else {
 			redialNote = m.performRedial(ctx)
+			m.invalidateWANDevices()
 			_ = m.firewall.ApplyShield(ctx, m.resolveWANDevices(ctx), m.cfg.DDoSShield.WANIngressPort)
 		}
 	}

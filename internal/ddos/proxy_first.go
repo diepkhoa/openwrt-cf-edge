@@ -29,6 +29,7 @@ func (m *ShieldManager) TriggerProxyFirstRedial(ctx context.Context, reason stri
 
 	m.logger.Warn("proxy_first DDoS breach sustained, redialing WAN for clean IP", "reason", reason, "redial_hour_count", count)
 	redialNote := m.performRedial(ctx)
+	m.invalidateWANDevices()
 
 	newIP := ""
 	if m.discoverIPv4Fn != nil {
