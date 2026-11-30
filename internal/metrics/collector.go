@@ -265,7 +265,7 @@ func (c *Collector) cachedNftCounters(ctx context.Context) (bool, []RuleCounter)
 
 	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	out, err := c.nft.Run(callCtx, "", "-j", "list", "table", "inet", edgefw.TableName)
+	out, err := c.nft.Run(callCtx, "", "-j", "-t", "list", "table", "inet", edgefw.TableName)
 	active := err == nil
 	var rules []RuleCounter
 	if active && c.cfg.Metrics.IncludeNftCounters {

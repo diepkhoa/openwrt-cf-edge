@@ -59,18 +59,22 @@ func (m *ShieldManager) Run(ctx context.Context) {
 			cur, err := m.reader.Read(wanDevs[0], m.cfg.WAN.EffectiveOverlayDevice(), m.cfg.WAN.EffectiveLANDevice())
 			if err != nil {
 				m.logger.Debug("failed reading ddos metrics", "err", err)
+				m.invalidateWANDevices()
 				prevSample = RawCounters{}
 				breachStart = time.Time{}
 				continue
 			}
-			if m.dropReader != nil && m.cfg.DDoSShield.FWDropPPSThreshold > 0 {
+
+			rates := ComputeRates(prevSample, cur)
+			// FWDropPPS can never exceed WAN RXPPS, so skip querying nftables during normal traffic.
+			if m.dropReader != nil && m.cfg.DDoSShield.FWDropPPSThreshold > 0 &&
+				rates.Valid && rates.RXPPS > m.cfg.DDoSShield.FWDropPPSThreshold {
 				if dropPkts, ok, dropErr := m.dropReader.ReadDropPackets(ctx); dropErr == nil && ok {
 					cur.FWDropPackets = dropPkts
 					cur.HasFWDrops = true
+					rates = ComputeRates(prevSample, cur)
 				}
 			}
-
-			rates := ComputeRates(prevSample, cur)
 			prevSample = cur
 
 			reason := m.evaluateBreach(ctx, wanDevs[0], rates)
@@ -187,7 +191,23 @@ func (m *ShieldManager) ensureFirewall(ctx context.Context) {
 	}
 }
 
+func (m *ShieldManager) invalidateWANDevices() {
+	m.wanDevsMu.Lock()
+	m.cachedWANDevs = nil
+	m.cachedWANDevsAt = time.Time{}
+	m.wanDevsMu.Unlock()
+}
+
 func (m *ShieldManager) resolveWANDevices(ctx context.Context) []string {
+	now := m.nowFn()
+	m.wanDevsMu.Lock()
+	if len(m.cachedWANDevs) > 0 && !m.cachedWANDevsAt.IsZero() && now.Sub(m.cachedWANDevsAt) < defaultWANDevsCacheTTL {
+		cached := append([]string(nil), m.cachedWANDevs...)
+		m.wanDevsMu.Unlock()
+		return cached
+	}
+	m.wanDevsMu.Unlock()
+
 	var devs []string
 	ovDev := m.cfg.WAN.EffectiveOverlayDevice()
 	lanDev := m.cfg.WAN.EffectiveLANDevice()
@@ -197,18 +217,34 @@ func (m *ShieldManager) resolveWANDevices(ctx context.Context) []string {
 		}
 	}
 
-	if st, err := m.ubus.Status(ctx, m.cfg.WAN.IfaceV4); err == nil {
-		addIfValid(st.EffectiveL3Device())
-		addIfValid(st.Device)
-	}
-	if m.cfg.WAN.IfaceV6 != "" {
-		if st6, err := m.ubus.Status(ctx, m.cfg.WAN.IfaceV6); err == nil {
-			addIfValid(st6.EffectiveL3Device())
-			addIfValid(st6.Device)
+	if m.ubus != nil {
+		if st, err := m.ubus.Status(ctx, m.cfg.WAN.IfaceV4); err == nil {
+			addIfValid(st.EffectiveL3Device())
+			addIfValid(st.Device)
+		}
+		if m.cfg.WAN.IfaceV6 != "" {
+			if st6, err := m.ubus.Status(ctx, m.cfg.WAN.IfaceV6); err == nil {
+				addIfValid(st6.EffectiveL3Device())
+				addIfValid(st6.Device)
+			}
 		}
 	}
-	if len(devs) == 0 {
-		devs = append(devs, "pppoe-"+m.cfg.WAN.IfaceV4)
+	ubusResolved := len(devs) > 0
+	if !ubusResolved {
+		if m.cfg.WAN.WANDeviceV4 != "" {
+			addIfValid(m.cfg.WAN.WANDeviceV4)
+		}
+		if len(devs) == 0 {
+			devs = append(devs, "pppoe-"+m.cfg.WAN.IfaceV4)
+		}
 	}
-	return normalizeIfaces(devs)
+	resolved := normalizeIfaces(devs)
+
+	if ubusResolved || m.ubus == nil {
+		m.wanDevsMu.Lock()
+		m.cachedWANDevs = append([]string(nil), resolved...)
+		m.cachedWANDevsAt = m.nowFn()
+		m.wanDevsMu.Unlock()
+	}
+	return resolved
 }

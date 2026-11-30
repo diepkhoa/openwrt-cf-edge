@@ -13,8 +13,10 @@ type DropCounterReader interface {
 	ReadDropPackets(ctx context.Context) (uint64, bool, error)
 }
 
-// NftDropReader queries `nft -j list table inet cf_edge_fw` and sums all drop rule packet counters.
-type NftDropReader struct{}
+// NftDropReader queries `nft -j -t list table inet cf_edge_fw` and sums all drop rule packet counters.
+type NftDropReader struct {
+	runner NftRunner // nil executes `nft` directly with separate stdout/stderr buffers
+}
 
 type fwNFTJSON struct {
 	Nftables []struct {
@@ -27,19 +29,30 @@ type fwNFTRule struct {
 }
 
 // ReadDropPackets returns the cumulative packet count dropped by table inet cf_edge_fw.
-func (NftDropReader) ReadDropPackets(ctx context.Context) (uint64, bool, error) {
-	cmd := exec.CommandContext(ctx, "nft", "-j", "list", "table", "inet", "cf_edge_fw")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return 0, false, fmt.Errorf("nft list table cf_edge_fw: %w (%s)", err, stderr.String())
+func (r NftDropReader) ReadDropPackets(ctx context.Context) (uint64, bool, error) {
+	args := []string{"-j", "-t", "list", "table", "inet", "cf_edge_fw"}
+	var out []byte
+	if r.runner != nil {
+		var err error
+		out, err = r.runner.Run(ctx, "", args...)
+		if err != nil {
+			return 0, false, err
+		}
+	} else {
+		cmd := exec.CommandContext(ctx, "nft", args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return 0, false, fmt.Errorf("nft list table cf_edge_fw: %w (%s)", err, stderr.String())
+		}
+		out = stdout.Bytes()
 	}
-	total, ok, err := ParseFWDropPackets(stdout.Bytes())
+	total, ok, err := ParseFWDropPackets(out)
 	return total, ok, err
 }
 
-// ParseFWDropPackets parses `nft -j list table inet cf_edge_fw` JSON and sums packet counters of drop rules.
+// ParseFWDropPackets parses `nft -j -t list table inet cf_edge_fw` JSON and sums packet counters of drop rules.
 func ParseFWDropPackets(data []byte) (uint64, bool, error) {
 	var parsed fwNFTJSON
 	if err := json.Unmarshal(data, &parsed); err != nil {

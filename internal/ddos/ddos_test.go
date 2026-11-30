@@ -497,3 +497,154 @@ func TestParseFWDropPacketsAndProxyFirstRedial(t *testing.T) {
 		t.Fatalf("expected redial + DDNS sync in proxy_first mode, got downs=%d ups=%d synced=%d", ub.downs.Load(), ub.ups.Load(), synced.Load())
 	}
 }
+
+type recordingNftRunner struct {
+	args []string
+	out  []byte
+}
+
+func (r *recordingNftRunner) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	r.args = append([]string(nil), args...)
+	return r.out, nil
+}
+
+func TestNftDropReaderUsesTerseJSONFlag(t *testing.T) {
+	runner := &recordingNftRunner{
+		out: []byte(`{"nftables":[{"rule":{"chain":"prerouting_raw","expr":[{"counter":{"packets":123,"bytes":7380}},{"drop":null}]}}]}`),
+	}
+	reader := NftDropReader{runner: runner}
+	pkts, ok, err := reader.ReadDropPackets(context.Background())
+	if err != nil || !ok || pkts != 123 {
+		t.Fatalf("ReadDropPackets = (%d, %v, %v), want (123, true, nil)", pkts, ok, err)
+	}
+	wantArgs := []string{"-j", "-t", "list", "table", "inet", "cf_edge_fw"}
+	if strings.Join(runner.args, " ") != strings.Join(wantArgs, " ") {
+		t.Fatalf("nft args = %v, want %v", runner.args, wantArgs)
+	}
+}
+
+type countingDropReader struct {
+	calls atomic.Int32
+}
+
+func (c *countingDropReader) ReadDropPackets(context.Context) (uint64, bool, error) {
+	c.calls.Add(1)
+	return 0, true, nil
+}
+
+func TestDetectorSkipsNftBelowRXPPSThreshold(t *testing.T) {
+	cfg := &config.Config{
+		NodeName: "x96air",
+		WAN:      config.WANConfig{IfaceV4: "wan", OverlayDevice: "wt0", LANDevice: "br-lan"},
+		DDoSShield: config.DDoSShieldConfig{
+			Enabled:            true,
+			Mode:               "proxy_first",
+			CheckInterval:      config.Duration(5 * time.Millisecond),
+			SustainDuration:    config.Duration(50 * time.Millisecond),
+			FWDropPPSThreshold: 20000,
+			RXPPSThreshold:     50000,
+		},
+	}
+
+	t0 := time.Unix(8000, 0)
+	// Normal traffic: 5,000 pps <= 20,000 threshold on every tick.
+	reader := &fakeReader{
+		samples: []RawCounters{
+			{Timestamp: t0, Conntrack: 100, WANRxBytes: 1000, WANRxPackets: 100},
+			{Timestamp: t0.Add(time.Second), Conntrack: 100, WANRxBytes: 500_000, WANRxPackets: 5100},
+			{Timestamp: t0.Add(2 * time.Second), Conntrack: 100, WANRxBytes: 1_000_000, WANRxPackets: 10100},
+			{Timestamp: t0.Add(3 * time.Second), Conntrack: 100, WANRxBytes: 1_500_000, WANRxPackets: 15100},
+			{Timestamp: t0.Add(4 * time.Second), Conntrack: 100, WANRxBytes: 2_000_000, WANRxPackets: 20100},
+		},
+	}
+	dropReader := &countingDropReader{}
+
+	mgr := NewShieldManager(
+		cfg, &fakeUbus{}, fakePinger{}, reader, &fakeFirewall{}, nil,
+		state.NewStore(filepath.Join(t.TempDir(), "state.json")), nil,
+		nil, nil, filepath.Join(t.TempDir(), "shield.lock"), nil,
+		WithDropReader(dropReader),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	mgr.Run(ctx)
+
+	if got := dropReader.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 nft drop queries when RXPPS <= FWDropPPSThreshold, got %d", got)
+	}
+}
+
+type countingUbus struct {
+	fakeUbus
+	statusCalls atomic.Int32
+}
+
+func (c *countingUbus) Status(ctx context.Context, iface string) (ubus.InterfaceStatus, error) {
+	c.statusCalls.Add(1)
+	return c.fakeUbus.Status(ctx, iface)
+}
+
+type failOnceReader struct {
+	calls atomic.Int32
+}
+
+func (f *failOnceReader) Read(string, string, string) (RawCounters, error) {
+	if f.calls.Add(1) == 2 {
+		return RawCounters{}, errors.New("read wan rx_bytes: no such device")
+	}
+	return RawCounters{Timestamp: time.Now(), WANRxBytes: 100, WANRxPackets: 10}, nil
+}
+
+func TestResolveWANDevicesCacheTTLAndInvalidation(t *testing.T) {
+	now := time.Unix(9000, 0)
+	ub := &countingUbus{}
+	cfg := &config.Config{
+		WAN: config.WANConfig{IfaceV4: "wan", IfaceV6: "wan6", OverlayDevice: "wt0", LANDevice: "br-lan"},
+		DDoSShield: config.DDoSShieldConfig{
+			Enabled:       true,
+			CheckInterval: config.Duration(5 * time.Millisecond),
+		},
+	}
+
+	mgr := NewShieldManager(
+		cfg, ub, fakePinger{}, &failOnceReader{}, &fakeFirewall{}, nil,
+		nil, nil, nil, nil, filepath.Join(t.TempDir(), "shield.lock"), nil,
+		WithClock(func() time.Time { return now }),
+	)
+
+	devs := mgr.resolveWANDevices(context.Background())
+	if len(devs) == 0 {
+		t.Fatal("expected resolved WAN devices")
+	}
+	if got := ub.statusCalls.Load(); got != 2 {
+		t.Fatalf("initial resolveWANDevices ubus calls = %d, want 2", got)
+	}
+
+	// Mutate returned slice to confirm callers cannot corrupt internal cache.
+	devs[0] = "corrupted"
+
+	now = now.Add(30 * time.Second)
+	devs2 := mgr.resolveWANDevices(context.Background())
+	if devs2[0] == "corrupted" {
+		t.Fatal("cache slice leaked mutation from caller")
+	}
+	if got := ub.statusCalls.Load(); got != 2 {
+		t.Fatalf("cached resolveWANDevices within TTL made extra ubus calls: got %d, want 2", got)
+	}
+
+	// After 60s TTL expires, ubus should be queried again.
+	now = now.Add(30 * time.Second)
+	_ = mgr.resolveWANDevices(context.Background())
+	if got := ub.statusCalls.Load(); got != 4 {
+		t.Fatalf("resolveWANDevices after TTL expiry ubus calls = %d, want 4", got)
+	}
+
+	// Reader error in Run() should invalidate cache and trigger immediate ubus refresh on next tick.
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancel()
+	mgr.Run(ctx)
+	if got := ub.statusCalls.Load(); got < 6 {
+		t.Fatalf("expected Run reader error to invalidate WAN cache and re-query ubus, calls = %d", got)
+	}
+}

@@ -45,6 +45,6 @@ func rollbackTable(ctx context.Context, runner NftRunner, hadPrev bool, prevDump
 }
 
 func isTableActive(ctx context.Context, runner NftRunner) bool {
-	_, err := runner.Run(ctx, "", "list", "table", "inet", TableName)
+	_, err := runner.Run(ctx, "", "-t", "list", "table", "inet", TableName)
 	return err == nil
 }
