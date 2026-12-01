@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
-	"sort"
 	"strings"
 	"time"
 
@@ -36,6 +35,7 @@ type statusReport struct {
 	LockErr      error
 	NftActive    bool
 	EdgeFWStatus edgefw.RuntimeStatus
+	LiveDNS      *liveDNSReport
 	UbusStatus   ubus.InterfaceStatus
 	UbusErr      error
 }
@@ -75,6 +75,9 @@ func runStatus(args []string) error {
 	rep.EdgeFWStatus = deps.edgeFW.Status(ctx)
 	if deps.ubusClient != nil {
 		rep.UbusStatus, rep.UbusErr = deps.ubusClient.Status(ctx, deps.cfg.WAN.IfaceV4)
+	}
+	if deps.cfg.Cloudflare.Enabled {
+		rep.LiveDNS = fetchLiveDNSReport(ctx, deps.cfg, deps.cfAPI, rep.State, rep.LiveIPv4, rep.LiveIPv6)
 	}
 
 	if *jsonOut {
@@ -124,11 +127,7 @@ func renderStatus(w io.Writer, rep statusReport) {
 		fmt.Fprintln(w, "DDNS:          false")
 	}
 
-	if cfg.Cloudflare.Enabled && cfg.Reconcile.Enabled {
-		fmt.Fprintf(w, "Reconcile:     true (interval=%s)\n", cfg.Reconcile.Interval.Std())
-	} else {
-		fmt.Fprintln(w, "Reconcile:     false")
-	}
+	fmt.Fprintf(w, "Reconcile:     %s\n", formatReconcileStatus(cfg, st))
 
 	fmt.Fprintf(w, "PPPoE Guard:   %s\n", formatPPPoEGuardStatus(cfg.PPPoEGuard.Enabled, st.PPPoEStatus))
 	fmt.Fprintf(w, "DDoS Shield:   %s\n", formatDDoSShieldStatus(cfg.DDoSShield, rep.Shielded, rep.Lock, rep.LockErr, rep.NftActive))
@@ -170,23 +169,7 @@ func renderStatus(w io.Writer, rep statusReport) {
 		fmt.Fprintln(w, "PPPoE:         unavailable (requires OpenWrt ubus)")
 	}
 
-	if cfg.Cloudflare.Enabled && len(st.Records) > 0 {
-		fmt.Fprintln(w, "DNS Records:")
-		keys := make([]string, 0, len(st.Records))
-		for k := range st.Records {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			rec := st.Records[k]
-			extra := ""
-			if hasProxiedOnIPChange(cfg, rec.Subdomain) {
-				extra = " auto_proxy_on_ip_change=true"
-			}
-			fmt.Fprintf(w, "  - %-32s %-4s %-39s (id=%s proxied=%v%s)\n",
-				rec.Subdomain, rec.Type, rec.IP, rec.RecordID, rec.Proxied, extra)
-		}
-	}
+	renderDNSRecordsSection(w, rep)
 }
 
 func formatPPPoEGuardStatus(enabled bool, info *state.PPPoERuntimeInfo) string {

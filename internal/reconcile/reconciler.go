@@ -2,8 +2,9 @@ package reconcile
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
-	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/diepkhoa/openwrt-cf-edge/internal/cloudflare"
@@ -20,12 +21,18 @@ type DiscoverFunc func(ctx context.Context) (ipwatch.Snapshot, error)
 // SyncFunc forces a Cloudflare DDNS synchronization with specific options.
 type SyncFunc func(ctx context.Context, snap ipwatch.Snapshot, opts cloudflare.SyncOptions) error
 
+type reconcileTarget struct {
+	Subdomain  string
+	RecordType string
+}
+
 // Reconciler periodically verifies non-proxied DNS records against external resolvers.
 type Reconciler struct {
 	cfg            *config.Config
 	store          *state.Store
 	resolver       Resolver
 	cfIPs          *CFProxyCatalog
+	cfAPI          cloudflare.API
 	discoverFn     DiscoverFunc
 	syncFn         SyncFunc
 	shieldLockPath string
@@ -40,6 +47,13 @@ type Option func(*Reconciler)
 func WithStartupDelay(d time.Duration) Option {
 	return func(r *Reconciler) {
 		r.startupDelay = d
+	}
+}
+
+// WithCloudflareAPI enables origin-IP inspection via Cloudflare REST API when DNS resolves to a Cloudflare Proxy IP.
+func WithCloudflareAPI(api cloudflare.API) Option {
+	return func(r *Reconciler) {
+		r.cfAPI = api
 	}
 }
 
@@ -114,7 +128,8 @@ func (r *Reconciler) runTick(ctx context.Context) {
 	}
 }
 
-// ReconcileOnce inspects each non-proxied record and forces an update for mismatched subdomains.
+// ReconcileOnce inspects each configured non-static-proxied record (A and AAAA independently)
+// and forces an IP-only sync (preserving Cloudflare's proxied flag) for missing or drifted records.
 func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if state.IsShielded(r.shieldLockPath) {
 		r.logger.Debug("shield lock active, skipping DNS reconcile")
@@ -122,54 +137,84 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	}
 
 	st := r.store.Get()
-	var dirtySubdomains []string
+	cacheUpdates := make(map[string]state.RecordState)
+	var dirtyTargets []reconcileTarget
+	hadNetErr := false
 
 	for _, rec := range r.cfg.Cloudflare.Records {
 		if rec.Proxied {
 			continue
 		}
-		needsSync := false
-
-		if rec.IPv4 {
-			expected := expectedRecordIP(st, rec.Subdomain, "A", st.LastIPv4)
-			if r.checkRecordMismatch(ctx, rec.Subdomain, "A", expected, rec.ProxiedOnIPChange) {
-				needsSync = true
-			}
+		checks := []struct {
+			enabled  bool
+			recType  string
+			fallback string
+		}{
+			{enabled: rec.IPv4, recType: "A", fallback: st.LastIPv4},
+			{enabled: rec.IPv6, recType: "AAAA", fallback: st.LastIPv6},
 		}
-		if !needsSync && rec.IPv6 {
-			expected := expectedRecordIP(st, rec.Subdomain, "AAAA", st.LastIPv6)
-			if r.checkRecordMismatch(ctx, rec.Subdomain, "AAAA", expected, rec.ProxiedOnIPChange) {
-				needsSync = true
+		for _, chk := range checks {
+			if !chk.enabled {
+				continue
 			}
-		}
-
-		if needsSync {
-			dirtySubdomains = append(dirtySubdomains, rec.Subdomain)
+			expected := expectedRecordIP(st, rec.Subdomain, chk.recType, chk.fallback)
+			dirty, netErr := r.checkRecordMismatch(ctx, st, rec.Subdomain, chk.recType, expected, cacheUpdates)
+			if netErr {
+				hadNetErr = true
+			}
+			if dirty {
+				dirtyTargets = append(dirtyTargets, reconcileTarget{
+					Subdomain:  rec.Subdomain,
+					RecordType: chk.recType,
+				})
+			}
 		}
 	}
 
-	if len(dirtySubdomains) == 0 {
+	r.applyPassiveCacheUpdates(cacheUpdates)
+
+	if len(dirtyTargets) == 0 {
+		result := "ok"
+		if hadNetErr {
+			result = "net_error"
+		}
+		r.persistReconcileStatus(result, 0)
 		return nil
 	}
 
 	snap, err := r.discoverFn(ctx)
 	if err != nil {
+		r.persistReconcileStatus("error: "+err.Error(), 0)
 		return err
 	}
 	if state.IsShielded(r.shieldLockPath) {
 		return nil
 	}
 
-	for _, sub := range dirtySubdomains {
-		r.logger.Info("reconcile triggering force update", "subdomain", sub)
+	var fixedLabels []string
+	var lastErr error
+	for _, target := range dirtyTargets {
+		r.logger.Info("reconcile triggering IP-only force update", "subdomain", target.Subdomain, "type", target.RecordType)
 		if syncErr := r.syncFn(ctx, snap, cloudflare.SyncOptions{
-			Force:      true,
-			Subdomains: []string{sub},
+			Force:         true,
+			PreserveProxy: true,
+			Subdomains:    []string{target.Subdomain},
+			RecordTypes:   []string{target.RecordType},
 		}); syncErr != nil {
-			err = syncErr
+			lastErr = syncErr
+		} else {
+			fixedLabels = append(fixedLabels, fmt.Sprintf("%s (%s)", target.Subdomain, target.RecordType))
 		}
 	}
-	return err
+
+	result := "ok"
+	if lastErr != nil {
+		result = "error: " + lastErr.Error()
+	} else if len(fixedLabels) > 0 {
+		result = "fixed: " + strings.Join(fixedLabels, ", ")
+	}
+	r.persistReconcileStatus(result, len(fixedLabels))
+	return lastErr
 }
 
 func expectedRecordIP(st state.RuntimeState, subdomain, recordType, fallback string) string {
@@ -179,39 +224,40 @@ func expectedRecordIP(st state.RuntimeState, subdomain, recordType, fallback str
 	return fallback
 }
 
-func (r *Reconciler) checkRecordMismatch(ctx context.Context, subdomain, recordType, expectedIP string, allowCFProxy bool) bool {
-	res := r.resolver.Query(ctx, subdomain, recordType)
-	switch res.Outcome {
-	case OutcomeNetError:
-		r.logger.Debug("reconcile DNS query classified as NET_ERROR, skipping", "subdomain", subdomain, "type", recordType, "err", res.Err)
-		return false
-	case OutcomeNXDOMAIN, OutcomeNODATA:
-		r.logger.Info("reconcile detected missing DNS record", "subdomain", subdomain, "type", recordType, "outcome", res.Outcome)
-		return true
-	case OutcomeOK:
-		for _, ip := range res.IPs {
-			if r.cfIPs != nil && r.cfIPs.IsProxyIP(ctx, ip) {
-				if allowCFProxy {
-					r.logger.Debug("reconcile observed Cloudflare Proxy IP on proxied_on_ip_change record, preserving", "subdomain", subdomain, "ip", ip.String())
-					return false
-				}
-				r.logger.Warn("reconcile detected Cloudflare Proxy IP on non-proxied subdomain", "subdomain", subdomain, "ip", ip.String())
-				return true
-			}
+func (r *Reconciler) applyPassiveCacheUpdates(updates map[string]state.RecordState) {
+	if len(updates) == 0 || r.store == nil {
+		return
+	}
+	if err := r.store.Update(func(cur *state.RuntimeState) error {
+		if cur.Records == nil {
+			cur.Records = make(map[string]state.RecordState)
 		}
-		if expectedIP == "" {
-			return false
+		for k, v := range updates {
+			cur.Records[k] = v
 		}
-		expectedAddr, err := netip.ParseAddr(expectedIP)
-		if err != nil {
-			return false
+		return nil
+	}); err != nil {
+		r.logger.Warn("failed to persist passive reconcile cache updates", "err", err)
+	}
+}
+
+func (r *Reconciler) persistReconcileStatus(result string, fixedNow int) {
+	if r.store == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if err := r.store.Update(func(cur *state.RuntimeState) error {
+		prevCount := 0
+		if cur.ReconcileStatus != nil {
+			prevCount = cur.ReconcileStatus.FixedCount
 		}
-		if len(res.IPs) != 1 || res.IPs[0] != expectedAddr {
-			r.logger.Info("reconcile detected DNS IP drift", "subdomain", subdomain, "type", recordType, "dns", res.IPs, "expected", expectedIP)
-			return true
+		cur.ReconcileStatus = &state.ReconcileRuntimeInfo{
+			LastCheck:  now,
+			LastResult: result,
+			FixedCount: prevCount + fixedNow,
 		}
-		return false
-	default:
-		return false
+		return nil
+	}); err != nil {
+		r.logger.Warn("failed to persist reconcile status", "err", err)
 	}
 }

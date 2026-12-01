@@ -19,14 +19,15 @@ const (
 
 // RuntimeState holds dynamic cached DNS records and daemon runtime metadata.
 type RuntimeState struct {
-	LastIPv4      string                 `json:"last_ip_v4,omitempty"`
-	LastIPv6      string                 `json:"last_ip_v6,omitempty"`
-	LastUpdated   time.Time              `json:"last_updated,omitempty"`
-	Records       map[string]RecordState `json:"records,omitempty"`
-	CFProxyCache  *CFProxyIPCache        `json:"cf_proxy_cache,omitempty"`
-	RedialHistory []time.Time            `json:"redial_history,omitempty"`
-	PPPoEStatus   *PPPoERuntimeInfo      `json:"pppoe_status,omitempty"`
-	PendingNotify []string               `json:"pending_notify,omitempty"`
+	LastIPv4        string                 `json:"last_ip_v4,omitempty"`
+	LastIPv6        string                 `json:"last_ip_v6,omitempty"`
+	LastUpdated     time.Time              `json:"last_updated,omitempty"`
+	Records         map[string]RecordState `json:"records,omitempty"`
+	CFProxyCache    *CFProxyIPCache        `json:"cf_proxy_cache,omitempty"`
+	RedialHistory   []time.Time            `json:"redial_history,omitempty"`
+	PPPoEStatus     *PPPoERuntimeInfo      `json:"pppoe_status,omitempty"`
+	ReconcileStatus *ReconcileRuntimeInfo  `json:"reconcile_status,omitempty"`
+	PendingNotify   []string               `json:"pending_notify,omitempty"`
 }
 
 // RecordState caches the Cloudflare DNS record ID and last pushed IP per subdomain/type.
@@ -52,6 +53,13 @@ type PPPoERuntimeInfo struct {
 	LastCheck   time.Time `json:"last_check,omitempty"`
 	LastAction  string    `json:"last_action,omitempty"`
 	RedialCount int       `json:"redial_count"`
+}
+
+// ReconcileRuntimeInfo summarizes the latest periodic DNS reconcile check for `cf-edge status`.
+type ReconcileRuntimeInfo struct {
+	LastCheck  time.Time `json:"last_check,omitempty"`
+	LastResult string    `json:"last_result,omitempty"`
+	FixedCount int       `json:"fixed_count,omitempty"`
 }
 
 // RecordKey constructs the canonical map key for a subdomain and DNS record type.
@@ -206,44 +214,12 @@ func (st RuntimeState) clone() RuntimeState {
 		cp := *st.PPPoEStatus
 		out.PPPoEStatus = &cp
 	}
+	if st.ReconcileStatus != nil {
+		cp := *st.ReconcileStatus
+		out.ReconcileStatus = &cp
+	}
 	if st.PendingNotify != nil {
 		out.PendingNotify = append([]string(nil), st.PendingNotify...)
 	}
 	return out
-}
-
-func writeAtomicFile(targetPath string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, filepath.Base(targetPath)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file in %s: %w", dir, err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temp file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
-		return fmt.Errorf("rename %s -> %s: %w", tmpName, targetPath, err)
-	}
-	cleanup = false
-	return nil
 }

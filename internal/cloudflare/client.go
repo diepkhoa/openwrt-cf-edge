@@ -21,12 +21,13 @@ const (
 
 // DNSRecord models a Cloudflare DNS record returned or sent via REST v4.
 type DNSRecord struct {
-	ID      string `json:"id,omitempty"`
-	Type    string `json:"type"`
-	Name    string `json:"name"`
-	Content string `json:"content"`
-	TTL     int    `json:"ttl"`
-	Proxied bool   `json:"proxied"`
+	ID         string    `json:"id,omitempty"`
+	Type       string    `json:"type"`
+	Name       string    `json:"name"`
+	Content    string    `json:"content"`
+	TTL        int       `json:"ttl"`
+	Proxied    bool      `json:"proxied"`
+	ModifiedOn time.Time `json:"modified_on,omitempty"`
 }
 
 // APIError represents an error returned by the Cloudflare REST API.

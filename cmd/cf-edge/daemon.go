@@ -36,6 +36,7 @@ type runtimeDeps struct {
 	pinger     netutil.Pinger
 	notifier   *notify.TelegramClient
 	discoverer *ipwatch.Discoverer
+	cfAPI      cloudflare.API
 	updater    *cloudflare.Updater
 	firewall   ddos.Firewall
 	worker     ddos.WorkerAPI
@@ -103,14 +104,7 @@ func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
 			return ip, err
 		},
 		func(ctx context.Context) error {
-			if !cfg.Cloudflare.Enabled {
-				return nil
-			}
-			snap, err := discoverer.Discover(ctx)
-			if err != nil {
-				return err
-			}
-			return updater.Sync(ctx, snap, cloudflare.SyncOptions{Force: true})
+			return syncAfterShieldOrRedial(ctx, cfg, discoverer, updater)
 		},
 		state.DefaultShieldLockPath,
 		logger,
@@ -132,6 +126,7 @@ func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
 		pinger:     pinger,
 		notifier:   notifier,
 		discoverer: discoverer,
+		cfAPI:      cfAPI,
 		updater:    updater,
 		firewall:   firewall,
 		worker:     worker,
@@ -193,6 +188,7 @@ func runDaemon(args []string) error {
 		deps.updater.Sync,
 		state.DefaultShieldLockPath,
 		logger,
+		reconcile.WithCloudflareAPI(deps.cfAPI),
 	)
 
 	var pppoeGuard *pppoeguard.Guard
@@ -224,14 +220,7 @@ func runDaemon(args []string) error {
 					return ip, err
 				},
 				func(ctx context.Context) error {
-					if !deps.cfg.Cloudflare.Enabled {
-						return nil
-					}
-					snap, err := deps.discoverer.Discover(ctx)
-					if err != nil {
-						return err
-					}
-					return deps.updater.Sync(ctx, snap, cloudflare.SyncOptions{Force: true})
+					return syncAfterShieldOrRedial(ctx, deps.cfg, deps.discoverer, deps.updater)
 				},
 				state.DefaultShieldLockPath,
 				logger,
@@ -310,4 +299,19 @@ func runDaemon(args []string) error {
 	logger.Info("shutting down cf-edge daemon")
 	wg.Wait()
 	return nil
+}
+
+func syncAfterShieldOrRedial(ctx context.Context, cfg *config.Config, discoverer *ipwatch.Discoverer, updater *cloudflare.Updater) error {
+	if !cfg.Cloudflare.Enabled {
+		return nil
+	}
+	snap, err := discoverer.Discover(ctx)
+	if err != nil {
+		return err
+	}
+	return updater.Sync(ctx, snap, cloudflare.SyncOptions{
+		Force:         true,
+		ForceProxy:    cfg.DDoSShield.Mode == "proxy_first",
+		PreserveProxy: cfg.DDoSShield.Mode != "proxy_first",
+	})
 }
