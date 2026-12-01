@@ -26,11 +26,15 @@ type statusJSON struct {
 	LiveV4Err    string               `json:"live_ipv4_error,omitempty"`
 	LiveIPv6     string               `json:"live_ipv6,omitempty"`
 	LiveV6Err    string               `json:"live_ipv6_error,omitempty"`
-	Features     statusFeaturesJSON   `json:"features"`
-	Shield       statusShieldJSON     `json:"shield"`
-	EdgeFirewall edgefw.RuntimeStatus `json:"edge_firewall"`
-	PPPoE        statusPPPoEJSON      `json:"pppoe"`
-	Records      []state.RecordState  `json:"records"`
+	Features        statusFeaturesJSON          `json:"features"`
+	Shield          statusShieldJSON            `json:"shield"`
+	EdgeFirewall    edgefw.RuntimeStatus        `json:"edge_firewall"`
+	PPPoE           statusPPPoEJSON             `json:"pppoe"`
+	ReconcileStatus *state.ReconcileRuntimeInfo `json:"reconcile_status,omitempty"`
+	RecordsSource   string                      `json:"records_source,omitempty"`
+	RecordsError    string                      `json:"records_error,omitempty"`
+	LiveRecords     []liveRecordView            `json:"live_records,omitempty"`
+	Records         []state.RecordState         `json:"records"`
 }
 
 type statusFeaturesJSON struct {
@@ -125,6 +129,14 @@ func renderStatusJSON(w io.Writer, rep statusReport) error {
 		out.CachedIPv6 = st.LastIPv6
 		if !st.LastUpdated.IsZero() {
 			out.LastSync = st.LastUpdated.UTC().Format(time.RFC3339)
+		}
+		if st.ReconcileStatus != nil {
+			out.ReconcileStatus = st.ReconcileStatus
+		}
+		if rep.LiveDNS != nil {
+			out.RecordsSource = rep.LiveDNS.Source
+			out.RecordsError = rep.LiveDNS.Error
+			out.LiveRecords = rep.LiveDNS.Records
 		}
 	}
 	if rep.LiveIPv4Err == nil {

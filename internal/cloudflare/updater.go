@@ -28,8 +28,11 @@ var ErrShielded = errors.New("DDNS update skipped: shield lock is active")
 
 // SyncOptions controls DDNS synchronization behavior.
 type SyncOptions struct {
-	Force      bool
-	Subdomains []string
+	Force         bool
+	PreserveProxy bool
+	ForceProxy    bool
+	Subdomains    []string
+	RecordTypes   []string
 }
 
 type syncTask struct {
@@ -127,14 +130,14 @@ func (u *Updater) Sync(ctx context.Context, snap ipwatch.Snapshot, opts SyncOpti
 		return ErrShielded
 	}
 
-	tasks := u.buildTasks(snap, opts.Subdomains)
+	tasks := u.buildTasks(snap, opts.Subdomains, opts.RecordTypes)
 	if len(tasks) == 0 {
 		u.logger.Info("no matching DNS tasks for available WAN IPs")
 		return nil
 	}
 
 	currentState := u.store.Get()
-	if !opts.Force && u.allTasksSynced(currentState, tasks) {
+	if !opts.Force && !opts.ForceProxy && u.allTasksSynced(currentState, tasks, opts) {
 		u.logger.Debug("all DNS records already match state", "ipv4", snap.IPv4, "ipv6", snap.IPv6)
 		if len(currentState.PendingNotify) > 0 && u.notifier != nil {
 			u.flushDDNSNotification(ctx, snap, nil)
@@ -169,9 +172,10 @@ func (u *Updater) Sync(ctx context.Context, snap ipwatch.Snapshot, opts SyncOpti
 		st := u.store.Get()
 		var nextPending []syncTask
 		stateDirty := false
+		roundChanged := false
 
 		for _, task := range pending {
-			changed, dirty, err := u.syncTask(ctx, &st, task, opts.Force)
+			changed, dirty, err := u.syncTask(ctx, &st, task, opts)
 			if dirty {
 				stateDirty = true
 			}
@@ -182,6 +186,7 @@ func (u *Updater) Sync(ctx context.Context, snap ipwatch.Snapshot, opts SyncOpti
 				continue
 			}
 			if changed {
+				roundChanged = true
 				updatedLabels = append(updatedLabels, fmt.Sprintf("%s (%s)", task.Record.Subdomain, task.Type))
 			}
 		}
@@ -193,8 +198,10 @@ func (u *Updater) Sync(ctx context.Context, snap ipwatch.Snapshot, opts SyncOpti
 			if snap.IPv6 != "" {
 				st.LastIPv6 = snap.IPv6
 			}
-			st.LastUpdated = time.Now().UTC()
-			if saveErr := u.persistState(st); saveErr != nil {
+			if roundChanged {
+				st.LastUpdated = time.Now().UTC()
+			}
+			if saveErr := u.persistState(st, roundChanged); saveErr != nil {
 				u.logger.Error("failed to persist state", "err", saveErr)
 			}
 		}

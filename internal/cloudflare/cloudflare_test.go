@@ -351,3 +351,140 @@ func TestUpdaterProxiedOnIPChangePreservesWorkerDNSOnly(t *testing.T) {
 		t.Fatal("cf-edge unexpectedly reverted Worker's proxied=false back to true")
 	}
 }
+
+func TestUpdaterPreserveProxyOnReconcileAndNoopTimestamps(t *testing.T) {
+	var mu sync.Mutex
+	records := map[string]DNSRecord{
+		"edge.example.com|A": {
+			ID:         "rec-a",
+			Type:       "A",
+			Name:       "edge.example.com",
+			Content:    "198.51.100.2",
+			TTL:        60,
+			Proxied:    false,
+			ModifiedOn: time.Unix(1700000100, 0).UTC(),
+		},
+	}
+	var putBodies, postBodies []DNSRecord
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			qType := r.URL.Query().Get("type")
+			qName := r.URL.Query().Get("name")
+			var out []DNSRecord
+			if rec, ok := records[qName+"|"+qType]; ok {
+				out = append(out, rec)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": out})
+		case http.MethodPost:
+			var body DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			body.ID = "rec-" + strings.ToLower(body.Type)
+			records[body.Name+"|"+body.Type] = body
+			postBodies = append(postBodies, body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": body})
+		case http.MethodPut:
+			var body DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			body.ID = "rec-" + strings.ToLower(body.Type)
+			records[body.Name+"|"+body.Type] = body
+			putBodies = append(putBodies, body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "result": body})
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store := state.NewStore(filepath.Join(dir, "state.json"))
+	oldATime := time.Unix(1700000100, 0).UTC()
+	_ = store.Update(func(st *state.RuntimeState) error {
+		st.LastIPv4 = "198.51.100.2"
+		st.LastIPv6 = "2001:db8::2"
+		st.LastUpdated = oldATime
+		st.Records[state.RecordKey("edge.example.com", "A")] = state.RecordState{
+			RecordID:  "rec-a",
+			Subdomain: "edge.example.com",
+			Type:      "A",
+			IP:        "198.51.100.2",
+			Proxied:   false,
+			UpdatedAt: oldATime,
+		}
+		return nil
+	})
+
+	cfg := newTestConfig()
+	cfg.Cloudflare.Records = []config.RecordConfig{
+		{Subdomain: "edge.example.com", IPv4: true, IPv6: true, Proxied: false, ProxiedOnIPChange: true},
+	}
+	api := NewHTTPClient("secret", WithBaseURL(srv.URL))
+	upd := NewUpdater(cfg, api, store, nil, filepath.Join(dir, "shield.lock"), nil,
+		WithTiming(0, 0, 0, 1, 1),
+	)
+
+	// 1. Deleted AAAA while sibling A is DNS Only -> reconcile must create AAAA with proxied=false and NOT touch A.
+	err := upd.Sync(context.Background(), ipwatch.Snapshot{IPv4: "198.51.100.2", IPv6: "2001:db8::2"}, SyncOptions{
+		Force:         true,
+		PreserveProxy: true,
+		Subdomains:    []string{"edge.example.com"},
+		RecordTypes:   []string{"AAAA"},
+	})
+	if err != nil {
+		t.Fatalf("PreserveProxy reconcile create AAAA failed: %v", err)
+	}
+	if len(postBodies) != 1 || postBodies[0].Type != "AAAA" || postBodies[0].Proxied {
+		t.Fatalf("expected 1 AAAA POST with proxied=false, got %+v", postBodies)
+	}
+	if aState := store.Get().Records[state.RecordKey("edge.example.com", "A")]; !aState.UpdatedAt.Equal(oldATime) {
+		t.Fatalf("expected untouched A record UpdatedAt preserved (%v), got %v", oldATime, aState.UpdatedAt)
+	}
+
+	// 2. Worker hides A (proxied=true) and A drifts to wrong IP -> PreserveProxy update must keep proxied=true.
+	mu.Lock()
+	records["edge.example.com|A"] = DNSRecord{
+		ID: "rec-a", Type: "A", Name: "edge.example.com", Content: "198.51.100.99", TTL: 1, Proxied: true,
+	}
+	delete(records, "edge.example.com|AAAA")
+	mu.Unlock()
+
+	if err := upd.Sync(context.Background(), ipwatch.Snapshot{IPv4: "198.51.100.2", IPv6: "2001:db8::2"}, SyncOptions{
+		Force:         true,
+		PreserveProxy: true,
+		Subdomains:    []string{"edge.example.com"},
+	}); err != nil {
+		t.Fatalf("PreserveProxy reconcile update failed: %v", err)
+	}
+	if len(putBodies) != 1 || !putBodies[0].Proxied || putBodies[0].Content != "198.51.100.2" {
+		t.Fatalf("expected PUT keeping proxied=true and updating IP only, got %+v", putBodies)
+	}
+	if len(postBodies) != 2 || !postBodies[1].Proxied {
+		t.Fatalf("expected missing AAAA while A proxied=true to inherit proxied=true, got %+v", postBodies)
+	}
+
+	// 3. No-op Force sync when Worker later unproxies A must refresh cached Proxied WITHOUT overwriting LastUpdated.
+	beforeNoop := store.Get()
+	mu.Lock()
+	records["edge.example.com|A"] = DNSRecord{
+		ID: "rec-a", Type: "A", Name: "edge.example.com", Content: "198.51.100.2", TTL: 60, Proxied: false,
+	}
+	records["edge.example.com|AAAA"] = DNSRecord{
+		ID: "rec-aaaa", Type: "AAAA", Name: "edge.example.com", Content: "2001:db8::2", TTL: 60, Proxied: false,
+	}
+	mu.Unlock()
+	time.Sleep(15 * time.Millisecond)
+
+	if err := upd.Sync(context.Background(), ipwatch.Snapshot{IPv4: "198.51.100.2", IPv6: "2001:db8::2"}, SyncOptions{
+		Force: true,
+	}); err != nil {
+		t.Fatalf("no-op Force sync failed: %v", err)
+	}
+	afterNoop := store.Get()
+	if !afterNoop.LastUpdated.Equal(beforeNoop.LastUpdated) {
+		t.Fatalf("no-op Force sync mutated LastUpdated: before=%v after=%v", beforeNoop.LastUpdated, afterNoop.LastUpdated)
+	}
+	if afterNoop.Records[state.RecordKey("edge.example.com", "A")].Proxied {
+		t.Fatal("expected cached A Proxied refreshed to false on Force sync")
+	}
+}

@@ -2,28 +2,24 @@ package cloudflare
 
 import (
 	"context"
-	"strings"
 	"time"
 
-	"github.com/diepkhoa/openwrt-cf-edge/internal/ipwatch"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/state"
 )
 
-func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syncTask, force bool) (changed bool, dirty bool, err error) {
+func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syncTask, opts SyncOptions) (changed bool, dirty bool, err error) {
 	key := state.RecordKey(task.Record.Subdomain, task.Type)
 	cached := st.Records[key]
 	recordID := cached.RecordID
 
-	if !force && recordID != "" && cached.IP == task.TargetIP && (task.Record.ProxiedOnIPChange || cached.Proxied == task.Record.Proxied) {
+	if !opts.Force && !opts.ForceProxy && recordID != "" && cached.IP == task.TargetIP &&
+		(opts.PreserveProxy || task.Record.ProxiedOnIPChange || cached.Proxied == task.Record.Proxied) {
 		return false, false, nil
 	}
 
-	desiredProxied := task.Record.Proxied
-	if task.Record.ProxiedOnIPChange {
-		desiredProxied = true
-	}
-
-	if recordID == "" || force {
+	var keepRec *DNSRecord
+	shouldInspectRemote := recordID == "" || opts.Force || opts.PreserveProxy || opts.ForceProxy
+	if shouldInspectRemote {
 		listed, listErr := retryValue(ctx, u.apiRetries, u.apiRetryDelay, func(callCtx context.Context) ([]DNSRecord, error) {
 			return u.api.ListRecords(callCtx, u.cfg.Cloudflare.ZoneID, task.Type, task.Record.Subdomain)
 		})
@@ -31,7 +27,9 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 			return false, false, listErr
 		}
 
-		matched, keepForUpdate, staleIDs := classifyRecords(listed, task.TargetIP)
+		var matched *DNSRecord
+		var staleIDs []string
+		matched, keepRec, staleIDs = classifyRecords(listed, task.TargetIP)
 		for _, delID := range staleIDs {
 			if delErr := u.withAPIRetryNoVal(ctx, func(callCtx context.Context) error {
 				return u.api.DeleteRecord(callCtx, u.cfg.Cloudflare.ZoneID, delID)
@@ -42,27 +40,31 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 
 		if matched != nil {
 			recordID = matched.ID
-			st.Records[key] = state.RecordState{
+			keepRec = matched
+			updatedAt := preserveMatchedTimestamp(cached, *matched)
+			nextRec := state.RecordState{
 				RecordID:  matched.ID,
 				Subdomain: task.Record.Subdomain,
 				Type:      task.Type,
 				IP:        task.TargetIP,
 				Proxied:   matched.Proxied,
-				UpdatedAt: time.Now().UTC(),
+				UpdatedAt: updatedAt,
 			}
-			dirty = true
-			if task.Record.ProxiedOnIPChange || matched.Proxied == desiredProxied {
+			if recordStateDiffers(cached, nextRec) {
+				st.Records[key] = nextRec
+				dirty = true
+			}
+			if opts.PreserveProxy || (task.Record.ProxiedOnIPChange && !opts.ForceProxy) || matched.Proxied == task.Record.Proxied {
 				return len(staleIDs) > 0, dirty, nil
 			}
+		} else if keepRec != nil {
+			recordID = keepRec.ID
 		} else {
-			recordID = keepForUpdate
+			recordID = ""
 		}
 	}
 
-	desiredTTL := defaultTTL
-	if desiredProxied {
-		desiredTTL = 1 // Cloudflare Auto TTL required for proxied records.
-	}
+	desiredProxied, desiredTTL := u.resolveDesiredProxyAndTTL(ctx, cached, recordID != "", keepRec, task, opts)
 	desired := DNSRecord{
 		Type:    task.Type,
 		Name:    task.Record.Subdomain,
@@ -111,118 +113,114 @@ func (u *Updater) syncTask(ctx context.Context, st *state.RuntimeState, task syn
 	return true, true, nil
 }
 
-func classifyRecords(records []DNSRecord, targetIP string) (matched *DNSRecord, keepForUpdate string, deleteIDs []string) {
+func (u *Updater) resolveDesiredProxyAndTTL(
+	ctx context.Context,
+	cached state.RecordState,
+	hasExistingRecord bool,
+	keepRec *DNSRecord,
+	task syncTask,
+	opts SyncOptions,
+) (bool, int) {
+	if opts.PreserveProxy {
+		if keepRec != nil {
+			return keepRec.Proxied, ttlForRecord(keepRec.Proxied, keepRec.TTL)
+		}
+		if hasExistingRecord {
+			return cached.Proxied, ttlForRecord(cached.Proxied, 0)
+		}
+		proxied := u.resolveMissingRecordProxied(ctx, task)
+		return proxied, ttlForRecord(proxied, 0)
+	}
+
+	if !hasExistingRecord {
+		if opts.ForceProxy && task.Record.ProxiedOnIPChange {
+			return true, 1
+		}
+		proxied := u.resolveMissingRecordProxied(ctx, task)
+		return proxied, ttlForRecord(proxied, 0)
+	}
+
+	wanIPChanged := (cached.IP != "" && cached.IP != task.TargetIP) ||
+		(cached.IP == "" && keepRec != nil && keepRec.Content != task.TargetIP)
+
+	if opts.Force && !opts.ForceProxy && !wanIPChanged {
+		if keepRec != nil {
+			return keepRec.Proxied, ttlForRecord(keepRec.Proxied, keepRec.TTL)
+		}
+		return cached.Proxied, ttlForRecord(cached.Proxied, 0)
+	}
+
+	desiredProxied := task.Record.Proxied
+	if task.Record.ProxiedOnIPChange && (opts.ForceProxy || wanIPChanged) {
+		desiredProxied = true
+	}
+	return desiredProxied, ttlForRecord(desiredProxied, 0)
+}
+
+func (u *Updater) resolveMissingRecordProxied(ctx context.Context, task syncTask) bool {
+	siblingType := ""
+	if task.Type == "AAAA" && task.Record.IPv4 {
+		siblingType = "A"
+	} else if task.Type == "A" && task.Record.IPv6 {
+		siblingType = "AAAA"
+	}
+	if siblingType != "" {
+		siblings, err := retryValue(ctx, u.apiRetries, u.apiRetryDelay, func(callCtx context.Context) ([]DNSRecord, error) {
+			return u.api.ListRecords(callCtx, u.cfg.Cloudflare.ZoneID, siblingType, task.Record.Subdomain)
+		})
+		if err == nil && len(siblings) > 0 {
+			for _, sib := range siblings {
+				if sib.Proxied {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return task.Record.Proxied
+}
+
+func ttlForRecord(proxied bool, existingTTL int) int {
+	if proxied {
+		return 1
+	}
+	if existingTTL > 1 {
+		return existingTTL
+	}
+	return defaultTTL
+}
+
+func preserveMatchedTimestamp(cached state.RecordState, matched DNSRecord) time.Time {
+	if !matched.ModifiedOn.IsZero() && (cached.UpdatedAt.IsZero() || matched.Proxied != cached.Proxied || matched.ID != cached.RecordID || matched.Content != cached.IP) {
+		return matched.ModifiedOn.UTC()
+	}
+	return cached.UpdatedAt
+}
+
+func recordStateDiffers(a, b state.RecordState) bool {
+	return a.RecordID != b.RecordID ||
+		a.Subdomain != b.Subdomain ||
+		a.Type != b.Type ||
+		a.IP != b.IP ||
+		a.Proxied != b.Proxied ||
+		!a.UpdatedAt.Equal(b.UpdatedAt)
+}
+
+func classifyRecords(records []DNSRecord, targetIP string) (matched *DNSRecord, keepRec *DNSRecord, deleteIDs []string) {
 	for i := range records {
 		if records[i].Content == targetIP && matched == nil {
 			matched = &records[i]
 			continue
 		}
-		if matched == nil && keepForUpdate == "" {
-			keepForUpdate = records[i].ID
+		if matched == nil && keepRec == nil {
+			keepRec = &records[i]
 			continue
 		}
 		deleteIDs = append(deleteIDs, records[i].ID)
 	}
-	if matched != nil && keepForUpdate != "" {
-		deleteIDs = append(deleteIDs, keepForUpdate)
-		keepForUpdate = ""
+	if matched != nil && keepRec != nil {
+		deleteIDs = append(deleteIDs, keepRec.ID)
+		keepRec = nil
 	}
-	return matched, keepForUpdate, deleteIDs
-}
-
-func (u *Updater) withAPIRetryNoVal(ctx context.Context, fn func(context.Context) error) error {
-	_, err := retryValue(ctx, u.apiRetries, u.apiRetryDelay, func(c context.Context) (struct{}, error) {
-		return struct{}{}, fn(c)
-	})
-	return err
-}
-
-func retryValue[T any](ctx context.Context, maxRetries int, delay time.Duration, fn func(context.Context) (T, error)) (T, error) {
-	var zero T
-	var lastErr error
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if ctx.Err() != nil {
-			return zero, ctx.Err()
-		}
-		val, err := fn(ctx)
-		if err == nil {
-			return val, nil
-		}
-		lastErr = err
-		if !IsRetryableError(err) || attempt == maxRetries {
-			return zero, err
-		}
-		if delay > 0 {
-			if sleepErr := sleepCtx(ctx, delay); sleepErr != nil {
-				return zero, sleepErr
-			}
-		}
-	}
-	return zero, lastErr
-}
-
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-func (u *Updater) buildTasks(snap ipwatch.Snapshot, filterSubdomains []string) []syncTask {
-	var filter map[string]struct{}
-	if len(filterSubdomains) > 0 {
-		filter = make(map[string]struct{}, len(filterSubdomains))
-		for _, sub := range filterSubdomains {
-			filter[strings.ToLower(strings.TrimSpace(sub))] = struct{}{}
-		}
-	}
-
-	var tasks []syncTask
-	for _, rec := range u.cfg.Cloudflare.Records {
-		if filter != nil {
-			if _, ok := filter[strings.ToLower(rec.Subdomain)]; !ok {
-				continue
-			}
-		}
-		if rec.IPv4 && snap.IPv4 != "" {
-			tasks = append(tasks, syncTask{Record: rec, Type: "A", TargetIP: snap.IPv4})
-		}
-		if rec.IPv6 && snap.IPv6 != "" {
-			tasks = append(tasks, syncTask{Record: rec, Type: "AAAA", TargetIP: snap.IPv6})
-		}
-	}
-	return tasks
-}
-
-func (u *Updater) allTasksSynced(st state.RuntimeState, tasks []syncTask) bool {
-	for _, task := range tasks {
-		entry, ok := st.Records[state.RecordKey(task.Record.Subdomain, task.Type)]
-		if !ok || entry.RecordID == "" || entry.IP != task.TargetIP {
-			return false
-		}
-		if !task.Record.ProxiedOnIPChange && entry.Proxied != task.Record.Proxied {
-			return false
-		}
-	}
-	return true
-}
-
-func (u *Updater) persistState(next state.RuntimeState) error {
-	return u.store.Update(func(cur *state.RuntimeState) error {
-		if next.LastIPv4 != "" {
-			cur.LastIPv4 = next.LastIPv4
-		}
-		if next.LastIPv6 != "" {
-			cur.LastIPv6 = next.LastIPv6
-		}
-		cur.LastUpdated = next.LastUpdated
-		for k, v := range next.Records {
-			cur.Records[k] = v
-		}
-		return nil
-	})
+	return matched, keepRec, deleteIDs
 }

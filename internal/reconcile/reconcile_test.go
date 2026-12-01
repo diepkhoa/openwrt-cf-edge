@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -149,7 +150,7 @@ func TestReconcilerBehavior(t *testing.T) {
 	}
 
 	var mu sync.Mutex
-	var synced []string
+	var synced []cloudflare.SyncOptions
 	rec := NewReconciler(
 		cfg,
 		store,
@@ -161,10 +162,10 @@ func TestReconcilerBehavior(t *testing.T) {
 		func(_ context.Context, _ ipwatch.Snapshot, opts cloudflare.SyncOptions) error {
 			mu.Lock()
 			defer mu.Unlock()
-			if !opts.Force {
-				t.Errorf("expected Force=true from reconcile")
+			if !opts.Force || !opts.PreserveProxy {
+				t.Errorf("expected Force=true & PreserveProxy=true from reconcile, got %+v", opts)
 			}
-			synced = append(synced, opts.Subdomains...)
+			synced = append(synced, opts)
 			return nil
 		},
 		filepath.Join(dir, "shield.lock"),
@@ -174,8 +175,8 @@ func TestReconcilerBehavior(t *testing.T) {
 	if err := rec.ReconcileOnce(context.Background()); err != nil {
 		t.Fatalf("ReconcileOnce failed: %v", err)
 	}
-	if len(synced) != 2 || synced[0] != "cfproxy.example.com" || synced[1] != "drifted.example.com" {
-		t.Fatalf("unexpected synced subdomains: %v", synced)
+	if len(synced) != 1 || synced[0].Subdomains[0] != "drifted.example.com" || synced[0].RecordTypes[0] != "A" {
+		t.Fatalf("expected cfproxy.example.com preserved and only drifted.example.com (A) synced, got %+v", synced)
 	}
 
 	// Verify NET_ERROR does NOT trigger sync.
@@ -199,16 +200,95 @@ func TestReconcilerBehavior(t *testing.T) {
 	if err := recErr.ReconcileOnce(context.Background()); err != nil {
 		t.Fatalf("ReconcileOnce NET_ERROR failed: %v", err)
 	}
+	if stAfterErr := store.Get(); stAfterErr.ReconcileStatus == nil || stAfterErr.ReconcileStatus.LastResult != "net_error" {
+		t.Fatalf("expected ReconcileStatus net_error, got %+v", stAfterErr.ReconcileStatus)
+	}
+}
 
-	// Verify proxied_on_ip_change record preserves Cloudflare Proxy IP during Worker cooldown.
-	synced = nil
-	cfgProxyFirst := &config.Config{
+type mockReconcileCFAPI struct {
+	mu      sync.Mutex
+	records map[string][]cloudflare.DNSRecord
+}
+
+func (m *mockReconcileCFAPI) ListRecords(_ context.Context, _, recordType, name string) ([]cloudflare.DNSRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]cloudflare.DNSRecord(nil), m.records[name+"|"+recordType]...), nil
+}
+
+func (m *mockReconcileCFAPI) CreateRecord(context.Context, string, cloudflare.DNSRecord) (cloudflare.DNSRecord, error) {
+	return cloudflare.DNSRecord{}, nil
+}
+
+func (m *mockReconcileCFAPI) UpdateRecord(context.Context, string, string, cloudflare.DNSRecord) (cloudflare.DNSRecord, error) {
+	return cloudflare.DNSRecord{}, nil
+}
+
+func (m *mockReconcileCFAPI) DeleteRecord(context.Context, string, string) error {
+	return nil
+}
+
+func TestReconcilerProxiedOriginAndPassiveCacheHeal(t *testing.T) {
+	addr, stop := startMockUDPServer(t, func(q dnsmessage.Question) (dnsmessage.RCode, []net.IP) {
+		switch {
+		case q.Name.String() == "hidden-ok.example.com.":
+			return dnsmessage.RCodeSuccess, []net.IP{net.ParseIP("104.21.5.5")}
+		case q.Name.String() == "hidden-drift.example.com.":
+			return dnsmessage.RCodeSuccess, []net.IP{net.ParseIP("104.21.5.5")}
+		case q.Name.String() == "dual.example.com." && q.Type == dnsmessage.TypeA:
+			return dnsmessage.RCodeSuccess, []net.IP{net.ParseIP("203.0.113.10")}
+		case q.Name.String() == "dual.example.com." && q.Type == dnsmessage.TypeAAAA:
+			return dnsmessage.RCodeSuccess, nil // NODATA for AAAA
+		default:
+			return dnsmessage.RCodeNameError, nil
+		}
+	})
+	defer stop()
+
+	cfIPSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true,"result":{"ipv4_cidrs":["104.16.0.0/13"],"ipv6_cidrs":[]}}`))
+	}))
+	defer cfIPSrv.Close()
+
+	dir := t.TempDir()
+	store := state.NewStore(filepath.Join(dir, "state.json"))
+	oldLastUpdated := time.Unix(1700000100, 0).UTC()
+	oldRecordUpdated := time.Unix(1700000050, 0).UTC()
+	_ = store.Update(func(st *state.RuntimeState) error {
+		st.LastIPv4 = "203.0.113.10"
+		st.LastIPv6 = "2001:db8::10"
+		st.LastUpdated = oldLastUpdated
+		st.Records[state.RecordKey("dual.example.com", "A")] = state.RecordState{
+			RecordID:  "rec-dual-a",
+			Subdomain: "dual.example.com",
+			Type:      "A",
+			IP:        "203.0.113.10",
+			Proxied:   true, // Stale cached proxied=true; DNS now returns origin IP.
+			UpdatedAt: oldRecordUpdated,
+		}
+		return nil
+	})
+
+	cfAPI := &mockReconcileCFAPI{
+		records: map[string][]cloudflare.DNSRecord{
+			"hidden-ok.example.com|A": {
+				{ID: "rec-ok", Type: "A", Name: "hidden-ok.example.com", Content: "203.0.113.10", Proxied: true},
+			},
+			"hidden-drift.example.com|A": {
+				{ID: "rec-drift", Type: "A", Name: "hidden-drift.example.com", Content: "198.51.100.77", Proxied: true},
+			},
+		},
+	}
+
+	cfg := &config.Config{
 		NodeName: "x96air",
 		Cloudflare: config.CloudflareConfig{
 			Enabled: true,
+			ZoneID:  "zone-1",
 			Records: []config.RecordConfig{
-				{Subdomain: "cfproxy.example.com", IPv4: true, ProxiedOnIPChange: true},
-				{Subdomain: "drifted.example.com", IPv4: true, ProxiedOnIPChange: true},
+				{Subdomain: "hidden-ok.example.com", IPv4: true, Proxied: false},
+				{Subdomain: "hidden-drift.example.com", IPv4: true, Proxied: false, ProxiedOnIPChange: true},
+				{Subdomain: "dual.example.com", IPv4: true, IPv6: true, Proxied: false, ProxiedOnIPChange: true},
 			},
 		},
 		Reconcile: config.ReconcileConfig{
@@ -217,27 +297,53 @@ func TestReconcilerBehavior(t *testing.T) {
 			Resolvers: []string{addr},
 		},
 	}
-	recProxyFirst := NewReconciler(
-		cfgProxyFirst,
+
+	var mu sync.Mutex
+	var synced []cloudflare.SyncOptions
+	rec := NewReconciler(
+		cfg,
 		store,
 		NewDirectResolver([]string{addr}, time.Second),
 		NewCFProxyCatalog(store, cfIPSrv.URL),
 		func(context.Context) (ipwatch.Snapshot, error) {
-			return ipwatch.Snapshot{IPv4: "203.0.113.10"}, nil
+			return ipwatch.Snapshot{IPv4: "203.0.113.10", IPv6: "2001:db8::10"}, nil
 		},
 		func(_ context.Context, _ ipwatch.Snapshot, opts cloudflare.SyncOptions) error {
 			mu.Lock()
 			defer mu.Unlock()
-			synced = append(synced, opts.Subdomains...)
+			synced = append(synced, opts)
 			return nil
 		},
 		filepath.Join(dir, "shield.lock"),
 		nil,
+		WithCloudflareAPI(cfAPI),
 	)
-	if err := recProxyFirst.ReconcileOnce(context.Background()); err != nil {
-		t.Fatalf("ReconcileOnce proxy-first failed: %v", err)
+
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("ReconcileOnce failed: %v", err)
 	}
-	if len(synced) != 1 || synced[0] != "drifted.example.com" {
-		t.Fatalf("expected cfproxy.example.com skipped & drifted synced, got %v", synced)
+	if len(synced) != 2 {
+		t.Fatalf("expected 2 targeted sync calls (hidden-drift A + dual AAAA), got %+v", synced)
+	}
+	if synced[0].Subdomains[0] != "hidden-drift.example.com" || synced[0].RecordTypes[0] != "A" || !synced[0].PreserveProxy {
+		t.Fatalf("unexpected first sync target: %+v", synced[0])
+	}
+	if synced[1].Subdomains[0] != "dual.example.com" || synced[1].RecordTypes[0] != "AAAA" || !synced[1].PreserveProxy {
+		t.Fatalf("unexpected second sync target: %+v", synced[1])
+	}
+
+	st := store.Get()
+	if !st.LastUpdated.Equal(oldLastUpdated) {
+		t.Fatalf("expected LastUpdated preserved during passive heal, got %v", st.LastUpdated)
+	}
+	dualA := st.Records[state.RecordKey("dual.example.com", "A")]
+	if dualA.Proxied || !dualA.UpdatedAt.Equal(oldRecordUpdated) {
+		t.Fatalf("expected dual A passively healed to proxied=false with original UpdatedAt, got %+v", dualA)
+	}
+	if hiddenOK := st.Records[state.RecordKey("hidden-ok.example.com", "A")]; !hiddenOK.Proxied || hiddenOK.IP != "203.0.113.10" {
+		t.Fatalf("expected hidden-ok cached state refreshed from CF API, got %+v", hiddenOK)
+	}
+	if st.ReconcileStatus == nil || st.ReconcileStatus.FixedCount != 2 || !strings.Contains(st.ReconcileStatus.LastResult, "hidden-drift.example.com (A)") {
+		t.Fatalf("unexpected ReconcileStatus: %+v", st.ReconcileStatus)
 	}
 }

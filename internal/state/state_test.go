@@ -138,4 +138,24 @@ func TestShieldLockLifecycle(t *testing.T) {
 	if err != nil || !exists || !touched.Active {
 		t.Fatalf("expected touched file to read as active, got %+v exists=%v err=%v", touched, exists, err)
 	}
+
+	// Verify ReconcileStatus persists and clones independently.
+	recStore := NewStore(filepath.Join(dir, "reconcile-state.json"))
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := recStore.Update(func(st *RuntimeState) error {
+		st.ReconcileStatus = &ReconcileRuntimeInfo{
+			LastCheck:  now,
+			LastResult: "fixed: wg.example.com (AAAA)",
+			FixedCount: 1,
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Update ReconcileStatus failed: %v", err)
+	}
+	snap := recStore.Get()
+	snap.ReconcileStatus.FixedCount = 99
+	reloaded := recStore.Get()
+	if reloaded.ReconcileStatus == nil || reloaded.ReconcileStatus.FixedCount != 1 || !reloaded.ReconcileStatus.LastCheck.Equal(now) {
+		t.Fatalf("expected ReconcileStatus deep clone & persistence, got %+v", reloaded.ReconcileStatus)
+	}
 }

@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/diepkhoa/openwrt-cf-edge/internal/cloudflare"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/config"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/state"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/ubus"
@@ -209,5 +212,112 @@ func TestRenderStatusHidesDDNSAndReconcileWhenCloudflareDisabled(t *testing.T) {
 	}
 	if decoded.Features.DDNS || decoded.Features.Reconcile || decoded.CachedIPv4 != "" || len(decoded.Records) != 0 {
 		t.Fatalf("expected DDNS/Reconcile/records disabled in JSON, got %+v", decoded)
+	}
+}
+
+type fakeStatusCFAPI struct {
+	records map[string][]cloudflare.DNSRecord
+	err     error
+}
+
+func (f *fakeStatusCFAPI) ListRecords(_ context.Context, _, recordType, name string) ([]cloudflare.DNSRecord, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.records[name+"|"+recordType], nil
+}
+
+func (f *fakeStatusCFAPI) CreateRecord(context.Context, string, cloudflare.DNSRecord) (cloudflare.DNSRecord, error) {
+	return cloudflare.DNSRecord{}, nil
+}
+
+func (f *fakeStatusCFAPI) UpdateRecord(context.Context, string, string, cloudflare.DNSRecord) (cloudflare.DNSRecord, error) {
+	return cloudflare.DNSRecord{}, nil
+}
+
+func (f *fakeStatusCFAPI) DeleteRecord(context.Context, string, string) error {
+	return nil
+}
+
+func TestLiveDNSStatusAndCacheFallback(t *testing.T) {
+	modTime := time.Unix(1700000500, 0).UTC()
+	reconcileTime := time.Unix(1700000600, 0).UTC()
+	cfg := &config.Config{
+		NodeName: "x96air",
+		WAN:      config.WANConfig{IfaceV4: "wan"},
+		Cloudflare: config.CloudflareConfig{
+			Enabled: true,
+			ZoneID:  "zone-1",
+			Records: []config.RecordConfig{
+				{Subdomain: "wg.example.com", IPv4: true, IPv6: true, ProxiedOnIPChange: true},
+			},
+		},
+		Reconcile: config.ReconcileConfig{Enabled: true, Interval: config.Duration(20 * time.Minute)},
+	}
+	st := state.RuntimeState{
+		LastIPv4:    "42.112.57.151",
+		LastIPv6:    "2405:4803::1",
+		LastUpdated: modTime,
+		ReconcileStatus: &state.ReconcileRuntimeInfo{
+			LastCheck:  reconcileTime,
+			LastResult: "ok",
+			FixedCount: 1,
+		},
+		Records: map[string]state.RecordState{
+			"wg.example.com|A":    {RecordID: "rid-a", Subdomain: "wg.example.com", Type: "A", IP: "42.112.57.151", Proxied: false, UpdatedAt: modTime},
+			"wg.example.com|AAAA": {RecordID: "rid-aaaa", Subdomain: "wg.example.com", Type: "AAAA", IP: "2405:4803::1", Proxied: true, UpdatedAt: modTime},
+		},
+	}
+
+	// Case 1: Live Cloudflare shows AAAA missing while A is proxied=false (despite stale cache saying AAAA proxied=true).
+	api := &fakeStatusCFAPI{
+		records: map[string][]cloudflare.DNSRecord{
+			"wg.example.com|A": {
+				{ID: "rid-a", Type: "A", Name: "wg.example.com", Content: "42.112.57.99", Proxied: false, ModifiedOn: modTime},
+			},
+		},
+	}
+	liveRep := fetchLiveDNSReport(context.Background(), cfg, api, st, "42.112.57.151", "2405:4803::1")
+	var txt bytes.Buffer
+	renderStatus(&txt, statusReport{
+		OS:       "linux/arm64",
+		Version:  "v0.1.16",
+		Cfg:      cfg,
+		State:    st,
+		LiveIPv4: "42.112.57.151",
+		LiveIPv6: "2405:4803::1",
+		LiveDNS:  liveRep,
+	})
+	out := txt.String()
+	for _, want := range []string{
+		"DNS Records (live):",
+		"drift=expected:42.112.57.151",
+		"MISSING on Cloudflare expected=2405:4803::1",
+		`result="ok" fixed=1`,
+		"updated=" + modTime.Local().Format(time.RFC3339),
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in status output:\n%s", want, out)
+		}
+	}
+
+	var js bytes.Buffer
+	if err := renderStatusJSON(&js, statusReport{
+		OS: "linux/arm64", Version: "v0.1.16", Cfg: cfg, State: st, LiveDNS: liveRep,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var decoded statusJSON
+	if err := json.Unmarshal(js.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.RecordsSource != "live" || len(decoded.LiveRecords) != 2 || decoded.ReconcileStatus == nil || decoded.ReconcileStatus.FixedCount != 1 {
+		t.Fatalf("unexpected live JSON fields: %+v", decoded)
+	}
+
+	// Case 2: API failure falls back gracefully to cached state.
+	fallbackRep := fetchLiveDNSReport(context.Background(), cfg, &fakeStatusCFAPI{err: errors.New("timeout")}, st, "42.112.57.151", "2405:4803::1")
+	if fallbackRep.Source != "cache" || fallbackRep.Error != "timeout" || len(fallbackRep.Records) != 2 {
+		t.Fatalf("unexpected fallback report: %+v", fallbackRep)
 	}
 }
