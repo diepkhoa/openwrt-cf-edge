@@ -51,10 +51,16 @@ ddos_shield:
   wan_ingress_port: 443
   check_interval: "5s"
   sustain_duration: "25s"
+  sustain_window: "0s"                   # Optional (> sustain_duration, e.g. "35s"): K-of-M sliding window vs pulse-wave DDoS; 0s = consecutive ticks
   conntrack_threshold: 5000
+  conntrack_hard_threshold: 0            # Optional (> conntrack_threshold): hard ceiling triggering without WAN corroboration (0 = disabled)
+  conntrack_require_signal: false        # Optional: require WAN JunkPPS/FWDropPPS/ping_loss to confirm soft conntrack_threshold
+  conntrack_min_junk_pps: 0              # Optional corroboration PPS when conntrack_require_signal=true (0 -> auto-defaults to 1000)
   junk_mbps_threshold: 300
+  junk_pps_threshold: 0                  # Optional (>0, e.g. 25000): triggers with rx_pps/ping_loss (catches small-pkt & closed-port floods, 0 nft calls)
   rx_pps_threshold: 80000
-  fw_drop_pps_threshold: 0               # Optional (>0): read dropped PPS from table inet cf_edge_fw (avoids false positives on Guest/IPTV VLANs)
+  fw_drop_pps_threshold: 0               # Optional (>0): read dropped PPS from fw_drop_tables (avoids false positives on Guest/IPTV VLANs)
+  fw_drop_tables: []                     # Optional nftables "<family> <table>" targets (empty = ["inet cf_edge_fw"]; e.g. ["inet cf_edge_fw", "ip crowdsec", "ip6 crowdsec6"])
   max_redials_per_hour: 3
   status_poll_interval: "2m"
 

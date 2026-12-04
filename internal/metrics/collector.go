@@ -143,6 +143,10 @@ func (c *Collector) writeNetworkMetrics(ctx context.Context, w io.Writer) {
 		if rates.Valid {
 			fmt.Fprintf(w, "# HELP cf_edge_junk_mbps Estimated non-forwarded inbound WAN Mbps.\n# TYPE cf_edge_junk_mbps gauge\n")
 			fmt.Fprintf(w, "cf_edge_junk_mbps %.3f\n", rates.JunkMbps)
+			fmt.Fprintf(w, "# HELP cf_edge_wan_rx_pps Observed inbound WAN packets per second.\n# TYPE cf_edge_wan_rx_pps gauge\n")
+			fmt.Fprintf(w, "cf_edge_wan_rx_pps %.3f\n", rates.RXPPS)
+			fmt.Fprintf(w, "# HELP cf_edge_junk_pps Estimated non-forwarded inbound WAN packets per second.\n# TYPE cf_edge_junk_pps gauge\n")
+			fmt.Fprintf(w, "cf_edge_junk_pps %.3f\n", rates.JunkPPS)
 		}
 	}
 

@@ -53,6 +53,7 @@ type ShieldManager struct {
 	mu              sync.Mutex
 	wanDevsMu       sync.Mutex
 	cachedWANDevs   []string
+	cachedWANL3Devs []string
 	cachedWANDevsAt time.Time
 	nowFn           func() time.Time
 	brasFlushWait   time.Duration
@@ -124,12 +125,16 @@ func NewShieldManager(
 	if shieldLockPath == "" {
 		shieldLockPath = state.DefaultShieldLockPath
 	}
+	var fwDropTables []string
+	if cfg != nil {
+		fwDropTables = cfg.DDoSShield.EffectiveFWDropTables()
+	}
 	m := &ShieldManager{
 		cfg:            cfg,
 		ubus:           ubusClient,
 		pinger:         pinger,
 		reader:         reader,
-		dropReader:     NftDropReader{},
+		dropReader:     NewNftDropReader(nil, fwDropTables),
 		firewall:       firewall,
 		worker:         worker,
 		store:          store,

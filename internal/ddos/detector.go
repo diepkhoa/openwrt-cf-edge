@@ -19,16 +19,17 @@ func (m *ShieldManager) Run(ctx context.Context) {
 		m.ensureFirewall(ctx)
 	}
 
-	var (
-		prevSample  RawCounters
-		breachStart time.Time
-		lastPollAt  time.Time
-	)
-
 	tickDur := m.cfg.DDoSShield.CheckInterval.Std()
 	if tickDur <= 0 {
 		tickDur = 5 * time.Second
 	}
+	win := newBreachWindow(tickDur, m.cfg.DDoSShield.SustainDuration.Std(), m.cfg.DDoSShield.SustainWindow.Std())
+
+	var (
+		prevSample RawCounters
+		lastPollAt time.Time
+	)
+
 	ticker := time.NewTicker(tickDur)
 	defer ticker.Stop()
 
@@ -39,7 +40,7 @@ func (m *ShieldManager) Run(ctx context.Context) {
 		case <-ticker.C:
 			if m.cfg.DDoSShield.Mode != "proxy_first" && state.IsShielded(m.shieldLockPath) {
 				prevSample = RawCounters{}
-				breachStart = time.Time{}
+				win.Reset()
 				m.handleShieldedTick(ctx, &lastPollAt)
 				continue
 			}
@@ -49,26 +50,25 @@ func (m *ShieldManager) Run(ctx context.Context) {
 			}
 			lastPollAt = time.Time{}
 
-			wanDevs := m.resolveWANDevices(ctx)
-			if len(wanDevs) == 0 {
+			wanL3Devs := m.resolveWANL3Devices(ctx)
+			if len(wanL3Devs) == 0 {
 				prevSample = RawCounters{}
-				breachStart = time.Time{}
+				win.Reset()
 				continue
 			}
 
-			cur, err := m.reader.Read(wanDevs[0], m.cfg.WAN.EffectiveOverlayDevice(), m.cfg.WAN.EffectiveLANDevice())
+			cur, err := m.readSamples(wanL3Devs)
 			if err != nil {
 				m.logger.Debug("failed reading ddos metrics", "err", err)
 				m.invalidateWANDevices()
 				prevSample = RawCounters{}
-				breachStart = time.Time{}
+				win.Reset()
 				continue
 			}
 
 			rates := ComputeRates(prevSample, cur)
 			// FWDropPPS can never exceed WAN RXPPS, so skip querying nftables during normal traffic.
-			if m.dropReader != nil && m.cfg.DDoSShield.FWDropPPSThreshold > 0 &&
-				rates.Valid && rates.RXPPS > m.cfg.DDoSShield.FWDropPPSThreshold {
+			if m.shouldQueryFWDrops(rates, cur) {
 				if dropPkts, ok, dropErr := m.dropReader.ReadDropPackets(ctx); dropErr == nil && ok {
 					cur.FWDropPackets = dropPkts
 					cur.HasFWDrops = true
@@ -77,33 +77,60 @@ func (m *ShieldManager) Run(ctx context.Context) {
 			}
 			prevSample = cur
 
-			reason := m.evaluateBreach(ctx, wanDevs[0], rates)
-			if reason == "" {
-				breachStart = time.Time{}
+			prevHits := win.Hits()
+			reason := m.evaluateBreach(ctx, wanL3Devs[0], rates)
+			triggered, hits, size, lastReason := win.Record(reason != "", reason)
+			if reason != "" && prevHits == 0 && !triggered {
+				m.logger.Warn("DDoS threshold breached, tracking sustain window",
+					"mode", m.effectiveMode(), "hits", hits, "required", win.Required(), "window", size, "reason", reason)
+			}
+			if !triggered {
 				continue
 			}
-			if breachStart.IsZero() {
-				breachStart = m.nowFn()
-				m.logger.Warn("DDoS threshold breached, starting sustain timer", "mode", m.effectiveMode(), "reason", reason)
+
+			win.Reset()
+			prevSample = RawCounters{}
+			actionReason := lastReason
+			if size > win.Required() {
+				actionReason = fmt.Sprintf("%s (hits=%d/%d)", lastReason, hits, size)
+			}
+			if m.effectiveMode() == "proxy_first" {
+				if err := m.TriggerProxyFirstRedial(ctx, actionReason); err != nil {
+					m.logger.Error("TriggerProxyFirstRedial failed", "err", err)
+				}
 				continue
 			}
-			if m.nowFn().Sub(breachStart) >= m.cfg.DDoSShield.SustainDuration.Std() {
-				breachStart = time.Time{}
-				prevSample = RawCounters{}
-				if m.effectiveMode() == "proxy_first" {
-					if err := m.TriggerProxyFirstRedial(ctx, reason); err != nil {
-						m.logger.Error("TriggerProxyFirstRedial failed", "err", err)
-					}
-					continue
-				}
-				if err := m.EnterShield(ctx, reason, EnterOptions{}); err != nil {
-					m.logger.Error("EnterShield failed", "err", err)
-				} else {
-					lastPollAt = m.nowFn()
-				}
+			if err := m.EnterShield(ctx, actionReason, EnterOptions{}); err != nil {
+				m.logger.Error("EnterShield failed", "err", err)
+			} else {
+				lastPollAt = m.nowFn()
 			}
 		}
 	}
+}
+
+func (m *ShieldManager) readSamples(wanL3Devs []string) (RawCounters, error) {
+	ov := m.cfg.WAN.EffectiveOverlayDevice()
+	lan := m.cfg.WAN.EffectiveLANDevice()
+	if multi, ok := m.reader.(MultiWANSampleReader); ok {
+		return multi.ReadMulti(wanL3Devs, ov, lan)
+	}
+	return m.reader.Read(wanL3Devs[0], ov, lan)
+}
+
+func (m *ShieldManager) shouldQueryFWDrops(rates RateSnapshot, cur RawCounters) bool {
+	if m.dropReader == nil || !rates.Valid {
+		return false
+	}
+	ds := m.cfg.DDoSShield
+	if ds.FWDropPPSThreshold > 0 && rates.RXPPS > ds.FWDropPPSThreshold {
+		return true
+	}
+	if ds.ConntrackRequireSignal && ds.ConntrackThreshold > 0 && cur.Conntrack > ds.ConntrackThreshold {
+		minPPS := m.conntrackCorroborationPPS()
+		return rates.JunkPPS < minPPS && rates.RXPPS >= minPPS
+	}
+	return false
 }
 
 func (m *ShieldManager) handleShieldedTick(ctx context.Context, lastPollAt *time.Time) {
@@ -141,25 +168,66 @@ func (m *ShieldManager) effectiveMode() string {
 	return "shield"
 }
 
+func (m *ShieldManager) conntrackCorroborationPPS() float64 {
+	if m.cfg.DDoSShield.ConntrackMinJunkPPS > 0 {
+		return m.cfg.DDoSShield.ConntrackMinJunkPPS
+	}
+	return 1000
+}
+
 func (m *ShieldManager) evaluateBreach(ctx context.Context, wanL3 string, rates RateSnapshot) string {
-	if m.cfg.DDoSShield.ConntrackThreshold > 0 && rates.Conntrack > m.cfg.DDoSShield.ConntrackThreshold {
-		return fmt.Sprintf("conntrack=%d > %d", rates.Conntrack, m.cfg.DDoSShield.ConntrackThreshold)
-	}
-	if rates.Valid && m.cfg.DDoSShield.FWDropPPSThreshold > 0 && rates.HasFWDrops && rates.FWDropPPS > m.cfg.DDoSShield.FWDropPPSThreshold {
-		if m.cfg.DDoSShield.RXPPSThreshold > 0 && rates.RXPPS > m.cfg.DDoSShield.RXPPSThreshold {
-			return fmt.Sprintf("fw_drop_pps=%.0f > %.0f rx_pps=%.0f > %.0f", rates.FWDropPPS, m.cfg.DDoSShield.FWDropPPSThreshold, rates.RXPPS, m.cfg.DDoSShield.RXPPSThreshold)
+	ds := m.cfg.DDoSShield
+	pingChecked := false
+	pingFailed := false
+	checkPingLoss := func() bool {
+		if !pingChecked {
+			pingFailed = m.allPingsFail(ctx, wanL3)
+			pingChecked = true
 		}
-		if m.allPingsFail(ctx, wanL3) {
-			return fmt.Sprintf("fw_drop_pps=%.0f > %.0f + ping_loss", rates.FWDropPPS, m.cfg.DDoSShield.FWDropPPSThreshold)
+		return pingFailed
+	}
+
+	if ds.ConntrackHardThreshold > 0 && rates.Conntrack > ds.ConntrackHardThreshold {
+		return fmt.Sprintf("conntrack_hard=%d > %d", rates.Conntrack, ds.ConntrackHardThreshold)
+	}
+	if ds.ConntrackThreshold > 0 && rates.Conntrack > ds.ConntrackThreshold {
+		if !ds.ConntrackRequireSignal {
+			return fmt.Sprintf("conntrack=%d > %d", rates.Conntrack, ds.ConntrackThreshold)
+		}
+		minPPS := m.conntrackCorroborationPPS()
+		if rates.Valid && rates.JunkPPS >= minPPS {
+			return fmt.Sprintf("conntrack=%d > %d + junk_pps=%.0f", rates.Conntrack, ds.ConntrackThreshold, rates.JunkPPS)
+		}
+		if rates.Valid && rates.HasFWDrops && rates.FWDropPPS >= minPPS {
+			return fmt.Sprintf("conntrack=%d > %d + fw_drop_pps=%.0f", rates.Conntrack, ds.ConntrackThreshold, rates.FWDropPPS)
+		}
+		if checkPingLoss() {
+			return fmt.Sprintf("conntrack=%d > %d + ping_loss", rates.Conntrack, ds.ConntrackThreshold)
 		}
 	}
-	if !rates.Valid || m.cfg.DDoSShield.JunkMbpsThreshold <= 0 || rates.JunkMbps <= m.cfg.DDoSShield.JunkMbpsThreshold {
+	if rates.Valid && ds.FWDropPPSThreshold > 0 && rates.HasFWDrops && rates.FWDropPPS > ds.FWDropPPSThreshold {
+		if ds.RXPPSThreshold > 0 && rates.RXPPS > ds.RXPPSThreshold {
+			return fmt.Sprintf("fw_drop_pps=%.0f > %.0f rx_pps=%.0f > %.0f", rates.FWDropPPS, ds.FWDropPPSThreshold, rates.RXPPS, ds.RXPPSThreshold)
+		}
+		if checkPingLoss() {
+			return fmt.Sprintf("fw_drop_pps=%.0f > %.0f + ping_loss", rates.FWDropPPS, ds.FWDropPPSThreshold)
+		}
+	}
+	if rates.Valid && ds.JunkPPSThreshold > 0 && rates.JunkPPS > ds.JunkPPSThreshold {
+		if ds.RXPPSThreshold > 0 && rates.RXPPS > ds.RXPPSThreshold {
+			return fmt.Sprintf("junk_pps=%.0f > %.0f rx_pps=%.0f > %.0f", rates.JunkPPS, ds.JunkPPSThreshold, rates.RXPPS, ds.RXPPSThreshold)
+		}
+		if checkPingLoss() {
+			return fmt.Sprintf("junk_pps=%.0f > %.0f + ping_loss", rates.JunkPPS, ds.JunkPPSThreshold)
+		}
+	}
+	if !rates.Valid || ds.JunkMbpsThreshold <= 0 || rates.JunkMbps <= ds.JunkMbpsThreshold {
 		return ""
 	}
-	if m.cfg.DDoSShield.RXPPSThreshold > 0 && rates.RXPPS > m.cfg.DDoSShield.RXPPSThreshold {
-		return fmt.Sprintf("junk=%.1fMbps rx_pps=%.0f > %.0f", rates.JunkMbps, rates.RXPPS, m.cfg.DDoSShield.RXPPSThreshold)
+	if ds.RXPPSThreshold > 0 && rates.RXPPS > ds.RXPPSThreshold {
+		return fmt.Sprintf("junk=%.1fMbps rx_pps=%.0f > %.0f", rates.JunkMbps, rates.RXPPS, ds.RXPPSThreshold)
 	}
-	if m.allPingsFail(ctx, wanL3) {
+	if checkPingLoss() {
 		return fmt.Sprintf("junk=%.1fMbps + ping_loss", rates.JunkMbps)
 	}
 	return ""
@@ -181,70 +249,3 @@ func (m *ShieldManager) allPingsFail(ctx context.Context, wanL3 string) bool {
 	return true
 }
 
-func (m *ShieldManager) ensureFirewall(ctx context.Context) {
-	active, _ := m.firewall.IsActive(ctx)
-	if active {
-		return
-	}
-	if err := m.firewall.ApplyShield(ctx, m.resolveWANDevices(ctx), m.cfg.DDoSShield.WANIngressPort); err != nil {
-		m.logger.Warn("failed ensuring nft shield rule", "err", err)
-	}
-}
-
-func (m *ShieldManager) invalidateWANDevices() {
-	m.wanDevsMu.Lock()
-	m.cachedWANDevs = nil
-	m.cachedWANDevsAt = time.Time{}
-	m.wanDevsMu.Unlock()
-}
-
-func (m *ShieldManager) resolveWANDevices(ctx context.Context) []string {
-	now := m.nowFn()
-	m.wanDevsMu.Lock()
-	if len(m.cachedWANDevs) > 0 && !m.cachedWANDevsAt.IsZero() && now.Sub(m.cachedWANDevsAt) < defaultWANDevsCacheTTL {
-		cached := append([]string(nil), m.cachedWANDevs...)
-		m.wanDevsMu.Unlock()
-		return cached
-	}
-	m.wanDevsMu.Unlock()
-
-	var devs []string
-	ovDev := m.cfg.WAN.EffectiveOverlayDevice()
-	lanDev := m.cfg.WAN.EffectiveLANDevice()
-	addIfValid := func(dev string) {
-		if dev != "" && dev != ovDev && dev != lanDev && dev != "lo" {
-			devs = append(devs, dev)
-		}
-	}
-
-	if m.ubus != nil {
-		if st, err := m.ubus.Status(ctx, m.cfg.WAN.IfaceV4); err == nil {
-			addIfValid(st.EffectiveL3Device())
-			addIfValid(st.Device)
-		}
-		if m.cfg.WAN.IfaceV6 != "" {
-			if st6, err := m.ubus.Status(ctx, m.cfg.WAN.IfaceV6); err == nil {
-				addIfValid(st6.EffectiveL3Device())
-				addIfValid(st6.Device)
-			}
-		}
-	}
-	ubusResolved := len(devs) > 0
-	if !ubusResolved {
-		if m.cfg.WAN.WANDeviceV4 != "" {
-			addIfValid(m.cfg.WAN.WANDeviceV4)
-		}
-		if len(devs) == 0 {
-			devs = append(devs, "pppoe-"+m.cfg.WAN.IfaceV4)
-		}
-	}
-	resolved := normalizeIfaces(devs)
-
-	if ubusResolved || m.ubus == nil {
-		m.wanDevsMu.Lock()
-		m.cachedWANDevs = append([]string(nil), resolved...)
-		m.cachedWANDevsAt = m.nowFn()
-		m.wanDevsMu.Unlock()
-	}
-	return resolved
-}
