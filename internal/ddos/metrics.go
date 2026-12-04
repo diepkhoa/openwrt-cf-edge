@@ -14,19 +14,26 @@ const conntrackCountPath = "/proc/sys/net/netfilter/nf_conntrack_count"
 
 // RawCounters holds raw procfs/sysfs counters sampled at a point in time.
 type RawCounters struct {
-	Timestamp      time.Time
-	Conntrack      int64
-	WANRxBytes     uint64
-	WANRxPackets   uint64
-	OverlayTxBytes uint64
-	LANTxBytes     uint64
-	FWDropPackets  uint64
-	HasFWDrops     bool
+	Timestamp        time.Time
+	Conntrack        int64
+	WANRxBytes       uint64
+	WANRxPackets     uint64
+	OverlayTxBytes   uint64
+	OverlayTxPackets uint64
+	LANTxBytes       uint64
+	LANTxPackets     uint64
+	FWDropPackets    uint64
+	HasFWDrops       bool
 }
 
 // SampleReader reads kernel network and conntrack counters.
 type SampleReader interface {
 	Read(wanL3, overlayIface, lanIface string) (RawCounters, error)
+}
+
+// MultiWANSampleReader optionally reads and sums counters across multiple WAN L3 devices (e.g. separate v4/v6).
+type MultiWANSampleReader interface {
+	ReadMulti(wanL3Devs []string, overlayIface, lanIface string) (RawCounters, error)
 }
 
 // ProcSysReader reads counters directly from /proc and /sys on Linux.
@@ -51,8 +58,14 @@ func NewProcSysReader(extraLANDevices ...string) *ProcSysReader {
 	}
 }
 
-// Read collects conntrack, WAN RX bytes/packets, Overlay TX bytes, and optional LAN TX bytes.
+// Read collects conntrack, WAN RX bytes/packets, Overlay TX bytes/packets, and optional LAN TX bytes/packets.
 func (r *ProcSysReader) Read(wanL3, overlayIface, lanIface string) (RawCounters, error) {
+	return r.ReadMulti([]string{wanL3}, overlayIface, lanIface)
+}
+
+// ReadMulti collects conntrack, summed WAN RX bytes/packets across distinct wanL3Devs,
+// and Overlay + LAN + extraLAN TX bytes/packets. Failures reading secondary WAN devices are ignored.
+func (r *ProcSysReader) ReadMulti(wanL3Devs []string, overlayIface, lanIface string) (RawCounters, error) {
 	var out RawCounters
 	out.Timestamp = time.Now()
 
@@ -66,39 +79,76 @@ func (r *ProcSysReader) Read(wanL3, overlayIface, lanIface string) (RawCounters,
 		return out, err
 	}
 
-	if wanL3 == "" {
+	devs := uniqueNonEmpty(wanL3Devs)
+	if len(devs) == 0 {
 		return out, errors.New("empty wan L3 device")
 	}
-	rxBytes, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", wanL3, "statistics", "rx_bytes"))
-	if err != nil {
-		return out, fmt.Errorf("read wan rx_bytes: %w", err)
+	wanSet := make(map[string]struct{}, len(devs))
+	for i, dev := range devs {
+		wanSet[dev] = struct{}{}
+		rxBytes, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", dev, "statistics", "rx_bytes"))
+		if err != nil {
+			if i == 0 {
+				return out, fmt.Errorf("read wan rx_bytes: %w", err)
+			}
+			continue
+		}
+		rxPkts, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", dev, "statistics", "rx_packets"))
+		if err != nil {
+			if i == 0 {
+				return out, fmt.Errorf("read wan rx_packets: %w", err)
+			}
+			continue
+		}
+		out.WANRxBytes += rxBytes
+		out.WANRxPackets += rxPkts
 	}
-	rxPkts, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", wanL3, "statistics", "rx_packets"))
-	if err != nil {
-		return out, fmt.Errorf("read wan rx_packets: %w", err)
-	}
-	out.WANRxBytes = rxBytes
-	out.WANRxPackets = rxPkts
 
 	if overlayIface != "" {
 		if txOverlay, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", overlayIface, "statistics", "tx_bytes")); err == nil {
 			out.OverlayTxBytes = txOverlay
+		}
+		if txOverlayPkts, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", overlayIface, "statistics", "tx_packets")); err == nil {
+			out.OverlayTxPackets = txOverlayPkts
 		}
 	}
 	if lanIface != "" {
 		if txLAN, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", lanIface, "statistics", "tx_bytes")); err == nil {
 			out.LANTxBytes = txLAN
 		}
+		if txLANPkts, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", lanIface, "statistics", "tx_packets")); err == nil {
+			out.LANTxPackets = txLANPkts
+		}
 	}
 	for _, extra := range r.extraLANDevices {
-		if extra == "" || extra == lanIface || extra == overlayIface || extra == wanL3 {
+		if _, isWAN := wanSet[extra]; isWAN || extra == "" || extra == lanIface || extra == overlayIface {
 			continue
 		}
 		if txExtra, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", extra, "statistics", "tx_bytes")); err == nil {
 			out.LANTxBytes += txExtra
 		}
+		if txExtraPkts, err := readUint64File(filepath.Join(r.sysRoot, "class", "net", extra, "statistics", "tx_packets")); err == nil {
+			out.LANTxPackets += txExtraPkts
+		}
 	}
 	return out, nil
+}
+
+func uniqueNonEmpty(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 // RateSnapshot contains derived traffic rates between two consecutive RawCounters samples.
@@ -110,6 +160,9 @@ type RateSnapshot struct {
 	TXLANMbps     float64
 	JunkMbps      float64
 	RXPPS         float64
+	OverlayTXPPS  float64
+	LANTXPPS      float64
+	JunkPPS       float64
 	FWDropPPS     float64
 	HasFWDrops    bool
 }
@@ -126,13 +179,19 @@ func ComputeRates(prev, cur RawCounters) RateSnapshot {
 		return snap
 	}
 
-	var dOverlay uint64
+	var dOverlay, dOverlayPkts uint64
 	if cur.OverlayTxBytes >= prev.OverlayTxBytes {
 		dOverlay = cur.OverlayTxBytes - prev.OverlayTxBytes
 	}
-	var dLAN uint64
+	if cur.OverlayTxPackets >= prev.OverlayTxPackets {
+		dOverlayPkts = cur.OverlayTxPackets - prev.OverlayTxPackets
+	}
+	var dLAN, dLANPkts uint64
 	if cur.LANTxBytes >= prev.LANTxBytes {
 		dLAN = cur.LANTxBytes - prev.LANTxBytes
+	}
+	if cur.LANTxPackets >= prev.LANTxPackets {
+		dLANPkts = cur.LANTxPackets - prev.LANTxPackets
 	}
 
 	dWanBytes := cur.WANRxBytes - prev.WANRxBytes
@@ -147,6 +206,12 @@ func ComputeRates(prev, cur RawCounters) RateSnapshot {
 		snap.JunkMbps = 0
 	}
 	snap.RXPPS = float64(dWanPkts) / dt
+	snap.OverlayTXPPS = float64(dOverlayPkts) / dt
+	snap.LANTXPPS = float64(dLANPkts) / dt
+	snap.JunkPPS = snap.RXPPS - snap.OverlayTXPPS - snap.LANTXPPS
+	if snap.JunkPPS < 0 {
+		snap.JunkPPS = 0
+	}
 	if prev.HasFWDrops && cur.HasFWDrops && cur.FWDropPackets >= prev.FWDropPackets {
 		snap.HasFWDrops = true
 		snap.FWDropPPS = float64(cur.FWDropPackets-prev.FWDropPackets) / dt

@@ -312,6 +312,97 @@ ddos_shield:
 	if proxyFirstCfg.DDoSShield.Mode != "proxy_first" || proxyFirstCfg.DDoSShield.FWDropPPSThreshold != 30000 {
 		t.Fatalf("unexpected DDoSShield config: %+v", proxyFirstCfg.DDoSShield)
 	}
+	// Legacy/minimal config must leave all DDoS v2 opt-in features disabled/zero.
+	if proxyFirstCfg.DDoSShield.SustainWindow.Std() != 0 ||
+		proxyFirstCfg.DDoSShield.ConntrackHardThreshold != 0 ||
+		proxyFirstCfg.DDoSShield.ConntrackRequireSignal ||
+		proxyFirstCfg.DDoSShield.ConntrackMinJunkPPS != 0 ||
+		proxyFirstCfg.DDoSShield.JunkPPSThreshold != 0 ||
+		len(proxyFirstCfg.DDoSShield.FWDropTables) != 0 {
+		t.Fatalf("omitted DDoS v2 options must default to disabled/zero, got: %+v", proxyFirstCfg.DDoSShield)
+	}
+	if eff := proxyFirstCfg.DDoSShield.EffectiveFWDropTables(); len(eff) != 1 || eff[0] != "inet cf_edge_fw" {
+		t.Fatalf("EffectiveFWDropTables = %v, want [inet cf_edge_fw]", eff)
+	}
+
+	// Verify explicit DDoS v2 fields normalize and proxy_first allows junk_pps_threshold alone.
+	v2Cfg, err := Parse([]byte(`
+wan:
+  overlay_device: wt0
+cloudflare:
+  enabled: false
+ddos_shield:
+  enabled: true
+  mode: proxy_first
+  check_interval: 5s
+  sustain_duration: 25s
+  sustain_window: 35s
+  conntrack_threshold: 12000
+  conntrack_hard_threshold: 40000
+  conntrack_require_signal: true
+  junk_pps_threshold: 25000
+  fw_drop_tables: ["INET  cf_edge_fw", "ip crowdsec", "inet cf_edge_fw", "ip6 crowdsec6"]
+`))
+	if err != nil {
+		t.Fatalf("expected valid DDoS v2 config, got: %v", err)
+	}
+	if v2Cfg.DDoSShield.SustainWindow.Std() != 35*time.Second ||
+		v2Cfg.DDoSShield.ConntrackHardThreshold != 40000 ||
+		!v2Cfg.DDoSShield.ConntrackRequireSignal ||
+		v2Cfg.DDoSShield.ConntrackMinJunkPPS != 1000 ||
+		v2Cfg.DDoSShield.JunkPPSThreshold != 25000 ||
+		strings.Join(v2Cfg.DDoSShield.FWDropTables, ",") != "inet cf_edge_fw,ip crowdsec,ip6 crowdsec6" {
+		t.Fatalf("unexpected DDoS v2 normalized config: %+v", v2Cfg.DDoSShield)
+	}
+
+	for _, badV2 := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "sustain_window smaller than sustain_duration",
+			yaml: "wan:\n  overlay_device: wt0\ncloudflare:\n  enabled: false\nddos_shield:\n  enabled: true\n  mode: proxy_first\n  sustain_duration: 25s\n  sustain_window: 15s\n  junk_pps_threshold: 1000",
+			want: "sustain_window must be >= sustain_duration",
+		},
+		{
+			name: "sustain_window exceeds 4x sustain_duration",
+			yaml: "wan:\n  overlay_device: wt0\ncloudflare:\n  enabled: false\nddos_shield:\n  enabled: true\n  mode: proxy_first\n  sustain_duration: 25s\n  sustain_window: 120s\n  junk_pps_threshold: 1000",
+			want: "4 * sustain_duration",
+		},
+		{
+			name: "conntrack_hard_threshold <= conntrack_threshold",
+			yaml: "wan:\n  overlay_device: wt0\ncloudflare:\n  enabled: false\nddos_shield:\n  enabled: true\n  mode: proxy_first\n  conntrack_threshold: 12000\n  conntrack_hard_threshold: 12000",
+			want: "conntrack_hard_threshold must be greater",
+		},
+		{
+			name: "fw_drop_tables wrong token count",
+			yaml: "cloudflare:\n  enabled: false\nddos_shield:\n  fw_drop_tables: [\"cf_edge_fw\"]",
+			want: "<family> <table>",
+		},
+		{
+			name: "fw_drop_tables invalid family",
+			yaml: "cloudflare:\n  enabled: false\nddos_shield:\n  fw_drop_tables: [\"arp foo\"]",
+			want: "inet, ip, or ip6",
+		},
+		{
+			name: "fw_drop_tables invalid table chars",
+			yaml: "cloudflare:\n  enabled: false\nddos_shield:\n  fw_drop_tables: [\"inet bad;table\"]",
+			want: "invalid characters",
+		},
+		{
+			name: "negative junk_pps_threshold",
+			yaml: "cloudflare:\n  enabled: false\nddos_shield:\n  junk_pps_threshold: -5",
+			want: "junk_pps_threshold must be non-negative",
+		},
+	} {
+		t.Run(badV2.name, func(t *testing.T) {
+			_, err := Parse([]byte(badV2.yaml))
+			if err == nil || !strings.Contains(err.Error(), badV2.want) {
+				t.Fatalf("Parse() err = %v, want substring %q", err, badV2.want)
+			}
+		})
+	}
 	if len(proxyFirstCfg.WAN.ExtraLANDevices) != 1 || proxyFirstCfg.WAN.ExtraLANDevices[0] != "eth1.30" {
 		t.Fatalf("expected deduplicated extra_lan_devices=[eth1.30], got %v", proxyFirstCfg.WAN.ExtraLANDevices)
 	}

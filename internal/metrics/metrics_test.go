@@ -126,8 +126,8 @@ func TestCollectorAndServerHTTPOutput(t *testing.T) {
 
 	t0 := time.Unix(1000, 0)
 	proc := &fakeProcReader{samples: []ddos.RawCounters{
-		{Timestamp: t0, Conntrack: 100, WANRxBytes: 1000, WANRxPackets: 50, OverlayTxBytes: 500, LANTxBytes: 100},
-		{Timestamp: t0.Add(time.Second), Conntrack: 120, WANRxBytes: 26_001_000, WANRxPackets: 5050, OverlayTxBytes: 1_000_500, LANTxBytes: 100},
+		{Timestamp: t0, Conntrack: 100, WANRxBytes: 1000, WANRxPackets: 50, OverlayTxBytes: 500, OverlayTxPackets: 10, LANTxBytes: 100, LANTxPackets: 20},
+		{Timestamp: t0.Add(time.Second), Conntrack: 120, WANRxBytes: 26_001_000, WANRxPackets: 5050, OverlayTxBytes: 1_000_500, OverlayTxPackets: 510, LANTxBytes: 100, LANTxPackets: 520},
 	}}
 
 	nft := &fakeNft{}
@@ -150,6 +150,8 @@ func TestCollectorAndServerHTTPOutput(t *testing.T) {
 	for _, want := range []string{
 		`cf_edge_info{version="v0.1.12",node="x96air",platform="openwrt"} 1`,
 		`cf_edge_junk_mbps 200.000`,
+		`cf_edge_wan_rx_pps 5000.000`,
+		`cf_edge_junk_pps 4000.000`,
 		`cf_edge_fw_active 1`,
 		`cf_edge_fw_geoip_cidrs{family="ipv4"} 2`,
 		`cf_edge_fw_rule_packets_total{chain="prerouting_raw",rule="geoip_haproxy_https_v4",verdict="drop"} 42`,

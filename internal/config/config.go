@@ -192,19 +192,34 @@ type PPPoEGuardConfig struct {
 
 // DDoSShieldConfig configures optional edge DDoS detection, firewall shielding, and Worker sync.
 type DDoSShieldConfig struct {
-	Enabled            bool     `yaml:"enabled"`
-	Mode               string   `yaml:"mode"` // "shield" (default) or "proxy_first"
-	WorkerURL          string   `yaml:"worker_url"`
-	WorkerToken        string   `yaml:"worker_token"`
-	WANIngressPort     int      `yaml:"wan_ingress_port"`
-	CheckInterval      Duration `yaml:"check_interval"`
-	SustainDuration    Duration `yaml:"sustain_duration"`
-	ConntrackThreshold int64    `yaml:"conntrack_threshold"`
-	JunkMbpsThreshold  float64  `yaml:"junk_mbps_threshold"`
-	RXPPSThreshold     float64  `yaml:"rx_pps_threshold"`
-	FWDropPPSThreshold float64  `yaml:"fw_drop_pps_threshold"` // Optional drop PPS threshold read from table inet cf_edge_fw
-	MaxRedialsPerHour  int      `yaml:"max_redials_per_hour"`
-	StatusPollInterval Duration `yaml:"status_poll_interval"`
+	Enabled                bool     `yaml:"enabled"`
+	Mode                   string   `yaml:"mode"` // "shield" (default) or "proxy_first"
+	WorkerURL              string   `yaml:"worker_url"`
+	WorkerToken            string   `yaml:"worker_token"`
+	WANIngressPort         int      `yaml:"wan_ingress_port"`
+	CheckInterval          Duration `yaml:"check_interval"`
+	SustainDuration        Duration `yaml:"sustain_duration"`
+	SustainWindow          Duration `yaml:"sustain_window"`           // Optional (>= sustain_duration): sliding window against pulse-wave DDoS (0 = consecutive)
+	ConntrackThreshold     int64    `yaml:"conntrack_threshold"`      // Soft conntrack threshold
+	ConntrackHardThreshold int64    `yaml:"conntrack_hard_threshold"` // Optional (> conntrack_threshold): triggers without WAN corroboration
+	ConntrackRequireSignal bool     `yaml:"conntrack_require_signal"` // Optional: require WAN JunkPPS/FWDropPPS/ping_loss when only soft threshold is exceeded
+	ConntrackMinJunkPPS    float64  `yaml:"conntrack_min_junk_pps"`   // Optional corroboration PPS threshold when conntrack_require_signal=true (default 1000)
+	JunkMbpsThreshold      float64  `yaml:"junk_mbps_threshold"`
+	JunkPPSThreshold       float64  `yaml:"junk_pps_threshold"` // Optional (>0): triggers with RX_PPS or ping_loss (catches small-packet/closed-port floods)
+	RXPPSThreshold         float64  `yaml:"rx_pps_threshold"`
+	FWDropPPSThreshold     float64  `yaml:"fw_drop_pps_threshold"` // Optional (>0): read dropped PPS from fw_drop_tables (default ["inet cf_edge_fw"])
+	FWDropTables           []string `yaml:"fw_drop_tables"`        // Optional nftables "<family> <table>" targets for FWDropPPS
+	MaxRedialsPerHour      int      `yaml:"max_redials_per_hour"`
+	StatusPollInterval     Duration `yaml:"status_poll_interval"`
+}
+
+// EffectiveFWDropTables returns the configured nftables "<family> <table>" targets,
+// defaulting to ["inet cf_edge_fw"] when fw_drop_tables is omitted.
+func (d DDoSShieldConfig) EffectiveFWDropTables() []string {
+	if len(d.FWDropTables) > 0 {
+		return d.FWDropTables
+	}
+	return []string{"inet cf_edge_fw"}
 }
 
 // TelegramConfig configures Telegram Bot notifications.
