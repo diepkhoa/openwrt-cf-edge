@@ -309,6 +309,9 @@ func TestManagerFullStreamCutConnAndUsageMetrics(t *testing.T) {
 	if len(comps) != 1 || comps[0].Name != "x96air-cf-edge" || len(comps[0].Metrics) != 1 {
 		t.Fatalf("unexpected usage metrics payload: %+v", gotUsage)
 	}
+	if comps[0].OS.Name == "" || comps[0].OS.Version == "" {
+		t.Fatalf("expected non-empty OS metadata in usage metrics, got %+v", comps[0].OS)
+	}
 	var sawDroppedPkts bool
 	for _, it := range comps[0].Metrics[0].Items {
 		if it.Name == "dropped" && it.Unit == "packet" && it.Value == 120 {
@@ -317,6 +320,24 @@ func TestManagerFullStreamCutConnAndUsageMetrics(t *testing.T) {
 	}
 	if !sawDroppedPkts {
 		t.Fatalf("expected dropped=120 packet item, got %+v", comps[0].Metrics[0].Items)
+	}
+}
+
+func TestParseOSRelease(t *testing.T) {
+	kwrt := `
+NAME="Kwrt"
+VERSION="25.12-SNAPSHOT"
+ID="kwrt"
+VERSION_ID="25.12-snapshot"
+`
+	info := parseOSRelease(kwrt)
+	if info.Name != "Kwrt" || info.Version != "25.12-snapshot" || info.Family == "" {
+		t.Fatalf("unexpected Kwrt OSInfo: %+v", info)
+	}
+
+	empty := parseOSRelease("")
+	if empty.Name == "" || empty.Version != "unknown" {
+		t.Fatalf("unexpected fallback OSInfo: %+v", empty)
 	}
 }
 
