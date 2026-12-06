@@ -40,7 +40,7 @@ type RemediationComponent struct {
 type OSInfo struct {
 	Name    string `json:"name"`
 	Family  string `json:"family,omitempty"`
-	Version string `json:"version,omitempty"`
+	Version string `json:"version"`
 }
 
 // MetricsWindow groups metric items collected during a reporting interval.
