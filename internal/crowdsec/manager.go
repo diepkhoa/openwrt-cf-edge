@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"os"
 	"runtime"
 	"slices"
 	"sort"
@@ -627,7 +628,7 @@ func (m *Manager) PushUsageMetricsOnce(ctx context.Context) error {
 				Name:                bouncerName,
 				Type:                "cf-edge-nftables-bouncer",
 				Version:             m.version,
-				OS:                  OSInfo{Name: runtime.GOOS, Family: runtime.GOARCH},
+				OS:                  detectOSInfo(),
 				UTCStartupTimestamp: m.startedAt.Unix(),
 				FeatureFlags:        m.featureFlags(),
 				Metrics: []MetricsWindow{
@@ -692,6 +693,57 @@ func deltaCounter(cur, prev uint64) uint64 {
 		return cur - prev
 	}
 	return cur // counter reset (table recreated)
+}
+
+func detectOSInfo() OSInfo {
+	data, err := os.ReadFile("/etc/os-release")
+	if err == nil {
+		if info := parseOSRelease(string(data)); info.Name != "" && info.Version != "" {
+			return info
+		}
+	}
+	info := OSInfo{Name: runtime.GOOS, Family: runtime.GOARCH}
+	if rel, rerr := os.ReadFile("/proc/sys/kernel/osrelease"); rerr == nil {
+		info.Version = strings.TrimSpace(string(rel))
+	}
+	if info.Version == "" {
+		info.Version = "unknown"
+	}
+	return info
+}
+
+func parseOSRelease(content string) OSInfo {
+	kv := make(map[string]string)
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		kv[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+	name := kv["NAME"]
+	if name == "" {
+		name = kv["ID"]
+	}
+	if name == "" {
+		name = runtime.GOOS
+	}
+	ver := kv["VERSION_ID"]
+	if ver == "" {
+		ver = kv["VERSION"]
+	}
+	if ver == "" {
+		ver = "unknown"
+	}
+	return OSInfo{
+		Name:    name,
+		Family:  runtime.GOOS,
+		Version: ver,
+	}
 }
 
 // Remove deletes `table inet <table_name>` from nftables cleanly.
