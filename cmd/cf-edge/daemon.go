@@ -13,6 +13,7 @@ import (
 
 	"github.com/diepkhoa/openwrt-cf-edge/internal/cloudflare"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/config"
+	"github.com/diepkhoa/openwrt-cf-edge/internal/crowdsec"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/ddos"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/edgefw"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/ipwatch"
@@ -40,9 +41,10 @@ type runtimeDeps struct {
 	updater    *cloudflare.Updater
 	firewall   ddos.Firewall
 	worker     ddos.WorkerAPI
-	shieldMgr  *ddos.ShieldManager
-	edgeFW     *edgefw.Manager
-	metricsCol *metrics.Collector
+	shieldMgr   *ddos.ShieldManager
+	edgeFW      *edgefw.Manager
+	crowdsecMgr *crowdsec.Manager
+	metricsCol  *metrics.Collector
 }
 
 func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
@@ -110,12 +112,14 @@ func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
 		logger,
 	)
 	edgeFW := edgefw.NewManager(cfg, ubusClient, nil, nil, nil, nil, notifier, logger)
+	crowdsecMgr := crowdsec.NewManager(cfg, version, nil, ubusClient, nil, nil, nil, logger)
 	metricsCol := metrics.NewCollector(cfg, env, version, ubusClient, store, ddos.NewProcSysReader(cfg.WAN.ExtraLANDevices...), nil, func(ctx context.Context) string {
 		if iface, _, err := netInsp.DefaultRouteIPv4(ctx); err == nil {
 			return iface
 		}
 		return ""
 	}, state.DefaultShieldLockPath)
+	metricsCol.SetCrowdSecProvider(crowdsecMgr)
 
 	return &runtimeDeps{
 		env:        env,
@@ -130,9 +134,10 @@ func buildDeps(cfgPath string, logger *slog.Logger) (*runtimeDeps, error) {
 		updater:    updater,
 		firewall:   firewall,
 		worker:     worker,
-		shieldMgr:  shieldMgr,
-		edgeFW:     edgeFW,
-		metricsCol: metricsCol,
+		shieldMgr:   shieldMgr,
+		edgeFW:      edgeFW,
+		crowdsecMgr: crowdsecMgr,
+		metricsCol:  metricsCol,
 	}, nil
 }
 
@@ -242,6 +247,8 @@ func runDaemon(args []string) error {
 		"ddos_shield", deps.env.HasUbus && deps.cfg.DDoSShield.Enabled,
 		"ddos_mode", deps.cfg.DDoSShield.Mode,
 		"edge_firewall", deps.cfg.EdgeFirewall.Enabled,
+		"crowdsec", deps.cfg.CrowdSec.Enabled,
+		"crowdsec_mode", deps.cfg.CrowdSec.Mode,
 		"metrics", deps.cfg.Metrics.Enabled,
 		"mesh_watchdog", deps.cfg.MeshWatchdog.Enabled,
 		"auto_update", deps.cfg.AutoUpdate.Enabled,
@@ -280,6 +287,12 @@ func runDaemon(args []string) error {
 			deps.edgeFW.SetListener(listener)
 		}
 		start("edgefw.Manager", deps.edgeFW.Run)
+	}
+	if deps.cfg.CrowdSec.Enabled {
+		if listener != nil {
+			deps.crowdsecMgr.SetListener(listener)
+		}
+		start("crowdsec.Manager", deps.crowdsecMgr.Run)
 	}
 	if deps.cfg.MeshWatchdog.Enabled {
 		meshWD := meshwatch.NewWatchdog(deps.cfg, nil, deps.pinger, deps.notifier, logger)

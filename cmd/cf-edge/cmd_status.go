@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/diepkhoa/openwrt-cf-edge/internal/config"
+	"github.com/diepkhoa/openwrt-cf-edge/internal/crowdsec"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/edgefw"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/state"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/ubus"
@@ -33,9 +34,10 @@ type statusReport struct {
 	Lock         state.ShieldLock
 	Shielded     bool
 	LockErr      error
-	NftActive    bool
-	EdgeFWStatus edgefw.RuntimeStatus
-	LiveDNS      *liveDNSReport
+	NftActive      bool
+	EdgeFWStatus   edgefw.RuntimeStatus
+	CrowdSecStatus crowdsec.RuntimeStatus
+	LiveDNS        *liveDNSReport
 	UbusStatus   ubus.InterfaceStatus
 	UbusErr      error
 }
@@ -73,6 +75,9 @@ func runStatus(args []string) error {
 	rep.Lock, rep.Shielded, rep.LockErr = state.ReadShieldLock(state.DefaultShieldLockPath)
 	rep.NftActive, _ = deps.firewall.IsActive(ctx)
 	rep.EdgeFWStatus = deps.edgeFW.Status(ctx)
+	if deps.cfg.CrowdSec.Enabled || crowdsec.TableExists(ctx, edgefw.ExecNftRunner{}, deps.cfg.CrowdSec.TableName) {
+		rep.CrowdSecStatus = deps.crowdsecMgr.InspectStatus(ctx)
+	}
 	if deps.ubusClient != nil {
 		rep.UbusStatus, rep.UbusErr = deps.ubusClient.Status(ctx, deps.cfg.WAN.IfaceV4)
 	}
@@ -132,6 +137,7 @@ func renderStatus(w io.Writer, rep statusReport) {
 	fmt.Fprintf(w, "PPPoE Guard:   %s\n", formatPPPoEGuardStatus(cfg.PPPoEGuard.Enabled, st.PPPoEStatus))
 	fmt.Fprintf(w, "DDoS Shield:   %s\n", formatDDoSShieldStatus(cfg.DDoSShield, rep.Shielded, rep.Lock, rep.LockErr, rep.NftActive))
 	fmt.Fprintf(w, "Edge Firewall: %s\n", formatEdgeFirewallStatus(cfg.EdgeFirewall.Enabled, rep.EdgeFWStatus))
+	fmt.Fprintf(w, "CrowdSec:      %s\n", formatCrowdSecStatus(cfg.CrowdSec, rep.CrowdSecStatus))
 	if cfg.Metrics.Enabled {
 		fmt.Fprintf(w, "Metrics:       true (%s:%d)\n", cfg.Metrics.BindDevice, cfg.Metrics.Port)
 	} else {
@@ -211,6 +217,18 @@ func formatEdgeFirewallStatus(enabled bool, st edgefw.RuntimeStatus) string {
 	}
 	return fmt.Sprintf("%v (nft=%v rules=%d geoip_v4=%d geoip_v6=%d)",
 		enabled, st.NftActive, st.RuleCount, st.GeoIPv4Count, st.GeoIPv6Count)
+}
+
+func formatCrowdSecStatus(cfg config.CrowdSecConfig, st crowdsec.RuntimeStatus) string {
+	if !cfg.Enabled && !st.NftActive {
+		return "false"
+	}
+	if cfg.Mode == "full" {
+		return fmt.Sprintf("%v (mode=full nft=%v table=%s ip_v4=%d ip_v6=%d range_v4=%d range_v6=%d drops=%d)",
+			cfg.Enabled, st.NftActive, valueOrDash(st.TableName), st.ActiveIPv4, st.ActiveIPv6, st.ActiveRangeV4, st.ActiveRangeV6, st.DroppedPackets)
+	}
+	return fmt.Sprintf("%v (mode=%s nft=%v table=%s range_v4=%d range_v6=%d drops=%d)",
+		cfg.Enabled, valueOrDash(cfg.Mode), st.NftActive, valueOrDash(st.TableName), st.ActiveRangeV4, st.ActiveRangeV6, st.DroppedPackets)
 }
 
 func valueOrDash(s string) string {

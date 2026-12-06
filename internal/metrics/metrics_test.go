@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/diepkhoa/openwrt-cf-edge/internal/config"
+	"github.com/diepkhoa/openwrt-cf-edge/internal/crowdsec"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/ddos"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/edgefw"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/platform"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/state"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/ubus"
+	"os"
 )
 
 func TestParseNftCountersHandlesCommentsAndUnnamedRules(t *testing.T) {
@@ -165,5 +167,103 @@ func TestCollectorAndServerHTTPOutput(t *testing.T) {
 	}
 	if got := strings.Join(nft.lastArgs, " "); got != "-j -t list table inet cf_edge_fw" {
 		t.Fatalf("collector nft args = %q, want %q", got, "-j -t list table inet cf_edge_fw")
+	}
+}
+
+type fakeCrowdSecProv struct {
+	st crowdsec.RuntimeStatus
+}
+
+func (f fakeCrowdSecProv) Snapshot(context.Context) crowdsec.RuntimeStatus {
+	return f.st
+}
+
+func TestCollectorSystemAndCrowdSecMetrics(t *testing.T) {
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	sysRoot := filepath.Join(dir, "sys")
+
+	mustWrite := func(relRoot, rel, content string) {
+		p := filepath.Join(relRoot, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustWrite(procRoot, "uptime", "12345.67 45678.90\n")
+	mustWrite(procRoot, "loadavg", "0.25 0.30 0.15 1/120 4321\n")
+	mustWrite(procRoot, "meminfo", "MemTotal:        1898720 kB\nMemAvailable:    1500000 kB\nSwapTotal:        617468 kB\nSwapFree:         617468 kB\n")
+	mustWrite(procRoot, filepath.Join("sys", "net", "netfilter", "nf_conntrack_max"), "262144\n")
+	mustWrite(sysRoot, filepath.Join("class", "thermal", "thermal_zone0", "type"), "cpu-thermal\n")
+	mustWrite(sysRoot, filepath.Join("class", "thermal", "thermal_zone0", "temp"), "40700\n")
+	mustWrite(sysRoot, filepath.Join("class", "net", "pppoe-wan", "statistics", "tx_bytes"), "987654\n")
+	mustWrite(sysRoot, filepath.Join("class", "net", "pppoe-wan", "statistics", "tx_packets"), "4321\n")
+	mustWrite(sysRoot, filepath.Join("class", "net", "wt0", "statistics", "rx_bytes"), "555111\n")
+	mustWrite(sysRoot, filepath.Join("class", "net", "wt0", "statistics", "rx_packets"), "2222\n")
+
+	cfg := &config.Config{
+		NodeName: "x96air",
+		WAN:      config.WANConfig{IfaceV4: "wan", WANDeviceV4: "pppoe-wan", OverlayDevice: "wt0", LANDevice: "eth1.20"},
+		CrowdSec: config.CrowdSecConfig{Enabled: true, Mode: "range_only", TableName: "cf_edge_crowdsec"},
+		Metrics:  config.MetricsConfig{Enabled: true, BindDevice: "wt0", Port: 9108},
+	}
+
+	proc := &fakeProcReader{samples: []ddos.RawCounters{{Timestamp: time.Unix(1000, 0), Conntrack: 258, WANRxBytes: 1000, WANRxPackets: 10}}}
+	col := NewCollector(cfg, platform.Env{HasUbus: false}, "v0.2.0", nil, nil, proc, &fakeNft{}, nil, filepath.Join(dir, "missing.lock"))
+	col.SetSystemReader(NewSystemReaderAt(procRoot, sysRoot))
+	col.SetCrowdSecProvider(fakeCrowdSecProv{st: crowdsec.RuntimeStatus{
+		Enabled:       true,
+		Mode:          "range_only",
+		TableName:     "cf_edge_crowdsec",
+		NftActive:     true,
+		LAPIUp:        true,
+		ActiveRangeV4: 5,
+		ActiveRangeV6: 1,
+		SyncOKTotal:   12,
+		LastSyncAt:    time.Unix(1796560000, 0),
+		ScopeCounters: []crowdsec.ScopeCounter{
+			{Chain: "input", Scope: "range", Family: "ipv4", Packets: 51, Bytes: 3060},
+		},
+	}})
+
+	var buf bytes.Buffer
+	col.WritePrometheus(context.Background(), &buf)
+	out := buf.String()
+
+	for _, want := range []string{
+		`cf_edge_process_start_time_seconds `,
+		`cf_edge_system_uptime_seconds 12345.67`,
+		`cf_edge_load_average{period="1m"} 0.25`,
+		`cf_edge_memory_bytes{type="total"} 1944289280`,
+		`cf_edge_thermal_celsius{zone="thermal_zone0",type="cpu-thermal"} 40.70`,
+		`cf_edge_conntrack_max 262144`,
+		`cf_edge_wan_tx_bytes_total{device="pppoe-wan"} 987654`,
+		`cf_edge_overlay_rx_bytes_total{device="wt0"} 555111`,
+		`cf_edge_crowdsec_up{mode="range_only"} 1`,
+		`cf_edge_crowdsec_table_active{table="cf_edge_crowdsec"} 1`,
+		`cf_edge_crowdsec_active_decisions{scope="range",family="ipv4"} 5`,
+		`cf_edge_crowdsec_dropped_packets_total{chain="input",scope="range",family="ipv4"} 51`,
+		`cf_edge_crowdsec_lapi_sync_total{result="ok"} 12`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("metrics output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestParseNftCountersDeduplicatesMatchingLabels(t *testing.T) {
+	sample := []byte(`{"nftables":[
+		{"rule":{"chain":"input","expr":[{"limit":{}},{"counter":{"packets":10,"bytes":500}},{"drop":null}]}},
+		{"rule":{"chain":"input","expr":[{"limit":{}},{"counter":{"packets":15,"bytes":700}},{"drop":null}]}}
+	]}`)
+	got, err := ParseNftCounters(sample)
+	if err != nil {
+		t.Fatalf("ParseNftCounters failed: %v", err)
+	}
+	if len(got) != 1 || got[0].Packets != 25 || got[0].Bytes != 1200 {
+		t.Fatalf("expected deduplicated sum (25 pkts, 1200 bytes), got %+v", got)
 	}
 }

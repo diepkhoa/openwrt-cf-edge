@@ -31,6 +31,7 @@ func defaultConfig() Config {
 		},
 		DDoSShield:   defaultDDoSShieldConfig(),
 		EdgeFirewall: defaultEdgeFirewallConfig(),
+		CrowdSec:     defaultCrowdSecConfig(),
 		Metrics: MetricsConfig{
 			Enabled:            false,
 			Port:               9108,
@@ -82,6 +83,7 @@ func (c *Config) normalizeAndValidate() error {
 		c.validatePPPoEGuard,
 		c.validateDDoSShield,
 		c.validateEdgeFirewall,
+		c.validateCrowdSec,
 		c.validateMetrics,
 		c.validateMeshWatchdog,
 		c.validateAutoUpdate,

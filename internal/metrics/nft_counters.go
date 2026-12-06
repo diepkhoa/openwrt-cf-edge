@@ -35,6 +35,7 @@ func ParseNftCounters(data []byte) ([]RuleCounter, error) {
 	}
 
 	var out []RuleCounter
+	idxByKey := make(map[string]int)
 	for _, entry := range parsed.Nftables {
 		if entry.Rule == nil {
 			continue
@@ -45,6 +46,13 @@ func ParseNftCounters(data []byte) ([]RuleCounter, error) {
 		}
 		verdict := extractVerdict(entry.Rule.Expr)
 		ruleName := deriveRuleLabel(entry.Rule.Comment, entry.Rule.Expr, verdict)
+		key := entry.Rule.Chain + "|" + ruleName + "|" + verdict
+		if idx, exists := idxByKey[key]; exists {
+			out[idx].Packets += packets
+			out[idx].Bytes += bytes
+			continue
+		}
+		idxByKey[key] = len(out)
 		out = append(out, RuleCounter{
 			Chain:   entry.Rule.Chain,
 			Rule:    ruleName,
