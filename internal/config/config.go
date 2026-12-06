@@ -54,10 +54,31 @@ type Config struct {
 	PPPoEGuard   PPPoEGuardConfig   `yaml:"pppoe_guard"`
 	DDoSShield   DDoSShieldConfig   `yaml:"ddos_shield"`
 	EdgeFirewall EdgeFirewallConfig `yaml:"edge_firewall"`
+	CrowdSec     CrowdSecConfig     `yaml:"crowdsec"`
 	Metrics      MetricsConfig      `yaml:"metrics"`
 	MeshWatchdog MeshWatchdogConfig `yaml:"mesh_watchdog"`
 	AutoUpdate   AutoUpdateConfig   `yaml:"auto_update"`
 	Telegram     TelegramConfig     `yaml:"telegram"`
+}
+
+// CrowdSecConfig configures the optional integrated CrowdSec LAPI nftables bouncer.
+type CrowdSecConfig struct {
+	Enabled           bool     `yaml:"enabled"`
+	Mode              string   `yaml:"mode"` // "range_only" (default) or "full"
+	APIURL            string   `yaml:"api_url"`
+	APIKey            string   `yaml:"api_key"`
+	PollInterval      Duration `yaml:"poll_interval"`
+	TableName         string   `yaml:"table_name"`
+	Priority          int      `yaml:"priority"`
+	WANDevices        []string `yaml:"wan_devices"`
+	IncludeIPv6       bool     `yaml:"include_ipv6"`
+	MinPrefixV4       int      `yaml:"min_prefix_v4"`
+	MinPrefixV6       int      `yaml:"min_prefix_v6"`
+	ExcludeCloudflare bool     `yaml:"exclude_cloudflare"`
+	WhitelistCIDRs    []string `yaml:"whitelist_cidrs"`
+	CutConnections    bool     `yaml:"cut_connections"`
+	UsageMetrics      bool     `yaml:"usage_metrics"`
+	MetricsInterval   Duration `yaml:"metrics_interval"`
 }
 
 // MetricsConfig configures the optional Prometheus /metrics exporter bound to the overlay device.

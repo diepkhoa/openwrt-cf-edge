@@ -104,6 +104,25 @@ edge_firewall:
       per_ip_pps: 5000
       per_ip_burst: 800
 
+# Optional: Integrated CrowdSec LAPI nftables bouncer (replaces cs-firewall-bouncer & range-sync script)
+crowdsec:
+  enabled: false
+  mode: "range_only"                         # "range_only" (CIDR ranges only) or "full" (Ip + Range)
+  api_url: "http://100.123.184.112:8082"     # CrowdSec LAPI URL over NetBird
+  api_key: ""                                # Bouncer API key from `cscli bouncers add`
+  poll_interval: "30s"                       # Default: 30s (range_only) or 10s (full)
+  table_name: "cf_edge_crowdsec"             # Independent inet table name
+  priority: 3                                # Default: 3 (range_only) or 4 (full)
+  wan_devices: []                            # Empty = auto-resolve active WAN L3 devices via ubus/Netlink
+  include_ipv6: true
+  min_prefix_v4: 16                          # Reject dangerously broad IPv4 ranges (< /16)
+  min_prefix_v6: 48                          # Reject dangerously broad IPv6 ranges (< /48)
+  exclude_cloudflare: true                   # Never ban Cloudflare Proxy CIDRs
+  whitelist_cidrs: []                        # Extra trusted IPs/CIDRs never banned locally
+  cut_connections: false                     # Optional: run `conntrack -D -s <ip>` on new local crowdsec/cscli IP bans
+  usage_metrics: true                        # Periodically push dropped stats to POST /v1/usage-metrics
+  metrics_interval: "15m"
+
 # Optional: Prometheus /metrics HTTP server bound strictly to NetBird/overlay IP (never exposed on WAN)
 metrics:
   enabled: false                             # Opt-in: enable on routers you want scraped by VictoriaMetrics/Grafana

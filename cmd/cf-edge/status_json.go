@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/diepkhoa/openwrt-cf-edge/internal/crowdsec"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/edgefw"
 	"github.com/diepkhoa/openwrt-cf-edge/internal/state"
 )
@@ -29,6 +30,7 @@ type statusJSON struct {
 	Features        statusFeaturesJSON          `json:"features"`
 	Shield          statusShieldJSON            `json:"shield"`
 	EdgeFirewall    edgefw.RuntimeStatus        `json:"edge_firewall"`
+	CrowdSec        crowdsec.RuntimeStatus      `json:"crowdsec"`
 	PPPoE           statusPPPoEJSON             `json:"pppoe"`
 	ReconcileStatus *state.ReconcileRuntimeInfo `json:"reconcile_status,omitempty"`
 	RecordsSource   string                      `json:"records_source,omitempty"`
@@ -45,6 +47,8 @@ type statusFeaturesJSON struct {
 	PPPoEGuard        bool   `json:"pppoe_guard"`
 	DDoSShield        bool   `json:"ddos_shield"`
 	EdgeFirewall      bool   `json:"edge_firewall"`
+	CrowdSec          bool   `json:"crowdsec"`
+	CrowdSecMode      string `json:"crowdsec_mode,omitempty"`
 	Metrics           bool   `json:"metrics"`
 	MetricsPort       int    `json:"metrics_port,omitempty"`
 	MetricsBindDevice string `json:"metrics_bind_device,omitempty"`
@@ -99,6 +103,8 @@ func renderStatusJSON(w io.Writer, rep statusReport) error {
 			PPPoEGuard:        cfg.PPPoEGuard.Enabled,
 			DDoSShield:        cfg.DDoSShield.Enabled,
 			EdgeFirewall:      cfg.EdgeFirewall.Enabled,
+			CrowdSec:          cfg.CrowdSec.Enabled,
+			CrowdSecMode:      cfg.CrowdSec.Mode,
 			Metrics:           cfg.Metrics.Enabled,
 			MetricsPort:       cfg.Metrics.Port,
 			MetricsBindDevice: cfg.Metrics.BindDevice,
@@ -118,6 +124,7 @@ func renderStatusJSON(w io.Writer, rep statusReport) error {
 			NftActive:      rep.NftActive,
 		},
 		EdgeFirewall: rep.EdgeFWStatus,
+		CrowdSec:     rep.CrowdSecStatus,
 		PPPoE: statusPPPoEJSON{
 			Iface: cfg.WAN.IfaceV4,
 		},

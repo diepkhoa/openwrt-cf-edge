@@ -444,3 +444,65 @@ ddos_shield:
 		})
 	}
 }
+
+func TestParseCrowdSecConfig(t *testing.T) {
+	valid, err := Parse([]byte(`
+wan:
+  overlay_device: wt0
+  lan_device: eth1.20
+cloudflare:
+  enabled: false
+crowdsec:
+  enabled: true
+  mode: "range_only"
+  api_url: "http://100.123.184.112:8082/"
+  api_key: "cs-key-123"
+  whitelist_cidrs: ["203.0.113.5"]
+`))
+	if err != nil {
+		t.Fatalf("Parse valid crowdsec failed: %v", err)
+	}
+	if valid.CrowdSec.APIURL != "http://100.123.184.112:8082" {
+		t.Fatalf("APIURL = %q, want trimmed slash", valid.CrowdSec.APIURL)
+	}
+	if valid.CrowdSec.PollInterval.Std() != 30*time.Second || valid.CrowdSec.Priority != 3 {
+		t.Fatalf("unexpected range_only defaults: poll=%s prio=%d", valid.CrowdSec.PollInterval.Std(), valid.CrowdSec.Priority)
+	}
+	if valid.CrowdSec.WhitelistCIDRs[0] != "203.0.113.5/32" {
+		t.Fatalf("normalized whitelist = %q, want 203.0.113.5/32", valid.CrowdSec.WhitelistCIDRs[0])
+	}
+
+	fullCfg, err := Parse([]byte(`
+cloudflare:
+  enabled: false
+crowdsec:
+  enabled: true
+  mode: "full"
+  api_url: "http://100.123.184.112:8082"
+  api_key: "cs-key-123"
+`))
+	if err != nil {
+		t.Fatalf("Parse full crowdsec failed: %v", err)
+	}
+	if fullCfg.CrowdSec.PollInterval.Std() != 10*time.Second || fullCfg.CrowdSec.Priority != 4 {
+		t.Fatalf("unexpected full defaults: poll=%s prio=%d", fullCfg.CrowdSec.PollInterval.Std(), fullCfg.CrowdSec.Priority)
+	}
+
+	badCases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"invalid mode", "cloudflare:\n  enabled: false\ncrowdsec:\n  enabled: true\n  mode: bad\n  api_url: http://127.0.0.1:8082\n  api_key: k", "crowdsec.mode"},
+		{"missing api_key", "cloudflare:\n  enabled: false\ncrowdsec:\n  enabled: true\n  api_url: http://127.0.0.1:8082", "crowdsec.api_key"},
+		{"forbidden wan_dev", "wan:\n  overlay_device: wt0\ncloudflare:\n  enabled: false\ncrowdsec:\n  enabled: true\n  api_url: http://127.0.0.1:8082\n  api_key: k\n  wan_devices: [wt0]", "crowdsec.wan_devices"},
+		{"broad min_prefix_v4", "cloudflare:\n  enabled: false\ncrowdsec:\n  enabled: true\n  api_url: http://127.0.0.1:8082\n  api_key: k\n  min_prefix_v4: 8", "min_prefix_v4"},
+	}
+	for _, bc := range badCases {
+		t.Run(bc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(bc.yaml)); err == nil || !strings.Contains(err.Error(), bc.want) {
+				t.Fatalf("Parse() err = %v, want substring %q", err, bc.want)
+			}
+		})
+	}
+}

@@ -40,6 +40,8 @@ func run(args []string) error {
 		return runShield(args[1:])
 	case "firewall":
 		return runFirewall(args[1:])
+	case "crowdsec":
+		return runCrowdSec(args[1:])
 	case "self-update":
 		return runSelfUpdate(args[1:])
 	case "config-example":
@@ -70,6 +72,7 @@ Usage:
   cf-edge restart
   cf-edge shield <enter [--no-redial] | exit | status>
   cf-edge firewall <render | apply [--refresh] | remove | status [--json]>
+  cf-edge crowdsec <sync | remove | status [--json]>
   cf-edge self-update [--check] [--version vX.Y.Z] [--no-restart]
   cf-edge config-example [--write]
   cf-edge version [--json]
